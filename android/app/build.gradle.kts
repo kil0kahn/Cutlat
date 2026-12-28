@@ -11,8 +11,23 @@ android {
         applicationId = "com.cutlat.sender"
         minSdk = 29
         targetSdk = 33
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("CUTLAT_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("CUTLAT_KEYSTORE_PASSWORD") ?: "cutlatrelease"
+                keyAlias = System.getenv("CUTLAT_KEY_ALIAS") ?: "cutlat"
+                keyPassword = System.getenv("CUTLAT_KEY_PASSWORD") ?: "cutlatrelease"
+            }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
     }
 
     buildTypes {
@@ -20,7 +35,12 @@ android {
             isMinifyEnabled = false
         }
         release {
+            isDebuggable = false
             isMinifyEnabled = false
+            val ksPath = System.getenv("CUTLAT_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

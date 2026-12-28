@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle circular badge behind emblem (inside 66dp safe zone) -->
+    <path
+        android:fillColor="#172554"
+        android:fillAlpha="0.65"
+        android:pathData="M54,24 A30,30 0 1,0 54,84 A30,30 0 1,0 54,24 Z" />
+
+    <!-- Outer Wi-Fi arc -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M34,44 C45,33 63,33 74,44" />
+
+    <!-- Inner Wi-Fi arc -->
+    <path
+        android:strokeColor="#7DD3FC"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M41,51 C48,44 60,44 67,51" />
+
+    <!-- 5-bar symmetrical Hi-Fi audio equalizer / waveform -->
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M38,63 L38,71" />
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M46,58 L46,74" />
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4.4"
+        android:strokeLineCap="round"
+        android:pathData="M54,54 L54,76" />
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M62,58 L62,74" />
+    <path
+        android:strokeColor="#F8FAFC"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M70,63 L70,71" />
+</vector>

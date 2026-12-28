@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
@@ -32,10 +33,16 @@ class AudioStreamService : Service() {
     companion object {
         const val ACTION_START = "com.cutlat.sender.ACTION_START"
         const val ACTION_STOP = "com.cutlat.sender.ACTION_STOP"
+        const val ACTION_VOL_DOWN = "com.cutlat.sender.ACTION_VOL_DOWN"
+        const val ACTION_VOL_UP = "com.cutlat.sender.ACTION_VOL_UP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_TARGET_IP = "target_ip"
         const val EXTRA_TARGET_PORT = "target_port"
+
+        private const val PREFS_NAME = "cutlat_sender_prefs"
+        private const val KEY_MANUAL_VOL = "manual_vol_pct"
+        private const val VOL_STEP = 5
 
         private const val CHANNEL_ID = "cutlat_audio_stream"
         private const val NOTIF_ID = 1001
@@ -52,8 +59,13 @@ class AudioStreamService : Service() {
         val isStreaming = AtomicBoolean(false)
         val packetsPerSec = AtomicInteger(0)
         val statusText = AtomicReference("Stopped")
+        val followPhoneVolume = AtomicBoolean(false)
+        val manualVolumePercent = AtomicInteger(80)
+        val effectiveVolumePercent = AtomicInteger(80)
     }
 
+    private var currentIp: String = "192.168.1.105"
+    private var currentPort: Int = 9090
     private var mediaProjection: MediaProjection? = null
     private var audioRecord: AudioRecord? = null
     private var streamThread: Thread? = null
@@ -72,6 +84,14 @@ class AudioStreamService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_VOL_DOWN -> {
+                adjustManualVolume(-VOL_STEP)
+                return START_STICKY
+            }
+            ACTION_VOL_UP -> {
+                adjustManualVolume(VOL_STEP)
+                return START_STICKY
+            }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -89,6 +109,8 @@ class AudioStreamService : Service() {
                     return START_NOT_STICKY
                 }
 
+                currentIp = targetIp
+                currentPort = targetPort
                 startForegroundWithNotification(targetIp, targetPort)
                 startStreaming(resultCode, resultData, targetIp, targetPort)
                 return START_STICKY
@@ -100,6 +122,59 @@ class AudioStreamService : Service() {
     override fun onDestroy() {
         stopStreaming()
         super.onDestroy()
+    }
+
+    private fun adjustManualVolume(delta: Int) {
+        followPhoneVolume.set(false)
+        val next = (manualVolumePercent.get() + delta).coerceIn(0, 100)
+        manualVolumePercent.set(next)
+        effectiveVolumePercent.set(next)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_MANUAL_VOL, next)
+            .putBoolean("follow_phone_vol", false)
+            .apply()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification(currentIp, currentPort))
+    }
+
+    private fun buildNotification(ip: String, port: Int): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPi = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val volDownPi = PendingIntent.getService(
+            this, 2,
+            Intent(this, AudioStreamService::class.java).apply { action = ACTION_VOL_DOWN },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val volUpPi = PendingIntent.getService(
+            this, 3,
+            Intent(this, AudioStreamService::class.java).apply { action = ACTION_VOL_UP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopPi = PendingIntent.getService(
+            this, 1,
+            Intent(this, AudioStreamService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val volPct = if (followPhoneVolume.get()) effectiveVolumePercent.get() else manualVolumePercent.get()
+
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("Cutlat Wi-Fi Audio • Vol $volPct%")
+            .setContentText("Streaming 48 kHz PCM -> $ip:$port")
+            .setSmallIcon(R.drawable.ic_notif_audio)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null as Icon?, "Vol -", volDownPi).build())
+            .addAction(Notification.Action.Builder(null as Icon?, "Vol +", volUpPi).build())
+            .addAction(Notification.Action.Builder(null as Icon?, "Stop", stopPi).build())
+            .build()
     }
 
     private fun startForegroundWithNotification(ip: String, port: Int) {
@@ -114,36 +189,9 @@ class AudioStreamService : Service() {
         }
         nm.createNotificationChannel(channel)
 
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val openPi = PendingIntent.getActivity(
-            this, 0, openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, AudioStreamService::class.java).apply {
-            action = ACTION_STOP
-        }
-        val stopPi = PendingIntent.getService(
-            this, 1, stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopAction = Notification.Action.Builder(null as Icon?, "Stop", stopPi).build()
-
-        val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Cutlat Wi-Fi Audio Active")
-            .setContentText("Streaming 48 kHz PCM -> $ip:$port")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .setContentIntent(openPi)
-            .setOngoing(true)
-            .addAction(stopAction)
-            .build()
-
         startForeground(
             NOTIF_ID,
-            notification,
+            buildNotification(ip, port),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         )
     }
@@ -260,6 +308,26 @@ class AudioStreamService : Service() {
 
             val dgram = DatagramPacket(packetBuf, PACKET_BYTES, destAddr, targetPort)
 
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val maxStreamVol = maxOf(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+
+            fun computeTargetGain(): Double {
+                val pct = if (followPhoneVolume.get()) {
+                    val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    ((cur * 100) / maxStreamVol).coerceIn(0, 100)
+                } else {
+                    manualVolumePercent.get().coerceIn(0, 100)
+                }
+                effectiveVolumePercent.set(pct)
+                if (pct <= 0) return 0.0
+                val norm = pct / 100.0
+                return norm * norm
+            }
+
+            var targetGain = computeTargetGain()
+            var currentGain = targetGain
+            var volPollCounter = 0
+
             var seq = 0
             var samplePos = 0L
             var pktCounter = 0
@@ -281,12 +349,42 @@ class AudioStreamService : Service() {
                 }
                 if (!running.get() || offset < PAYLOAD_BYTES) break
 
-                // Detect digital silence
+                // Refresh volume target every ~40 ms (8 packets)
+                if (++volPollCounter >= 8) {
+                    volPollCounter = 0
+                    targetGain = computeTargetGain()
+                }
+
+                // Apply click-free volume scaling and detect digital silence
                 var allZero = true
-                for (i in HEADER_BYTES until PACKET_BYTES) {
-                    if (packetBuf[i].toInt() != 0) {
-                        allZero = false
-                        break
+                if (currentGain >= 0.9999 && targetGain >= 0.9999) {
+                    for (i in HEADER_BYTES until PACKET_BYTES) {
+                        if (packetBuf[i].toInt() != 0) {
+                            allZero = false
+                            break
+                        }
+                    }
+                } else {
+                    var idx = HEADER_BYTES
+                    for (f in 0 until FRAMES_PER_PACKET) {
+                        currentGain += (targetGain - currentGain) * 0.005
+                        val g = if (currentGain < 1e-5) 0.0 else currentGain
+
+                        val lRaw = (packetBuf[idx].toInt() and 0xFF) or (packetBuf[idx + 1].toInt() shl 8)
+                        val rRaw = (packetBuf[idx + 2].toInt() and 0xFF) or (packetBuf[idx + 3].toInt() shl 8)
+                        val lSigned = lRaw.toShort().toInt()
+                        val rSigned = rRaw.toShort().toInt()
+
+                        val lOut = (lSigned * g).toInt().coerceIn(-32768, 32767)
+                        val rOut = (rSigned * g).toInt().coerceIn(-32768, 32767)
+
+                        if (lOut != 0 || rOut != 0) allZero = false
+
+                        packetBuf[idx] = (lOut and 0xFF).toByte()
+                        packetBuf[idx + 1] = ((lOut ushr 8) and 0xFF).toByte()
+                        packetBuf[idx + 2] = (rOut and 0xFF).toByte()
+                        packetBuf[idx + 3] = ((rOut ushr 8) and 0xFF).toByte()
+                        idx += 4
                     }
                 }
                 val flags = if (allZero) FLAG_SILENCE else 0
