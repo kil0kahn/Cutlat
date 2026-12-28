@@ -1,2 +1,2 @@
 # Cutlat
- Wifi Audio Streaming for windows
+Reduce Audio Latency in Windows 10
