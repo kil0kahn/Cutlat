@@ -11,7 +11,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
@@ -59,9 +58,7 @@ class AudioStreamService : Service() {
         val isStreaming = AtomicBoolean(false)
         val packetsPerSec = AtomicInteger(0)
         val statusText = AtomicReference("Stopped")
-        val followPhoneVolume = AtomicBoolean(false)
-        val manualVolumePercent = AtomicInteger(80)
-        val effectiveVolumePercent = AtomicInteger(80)
+        val streamVolumePercent = AtomicInteger(80)
     }
 
     private var currentIp: String = "192.168.1.105"
@@ -125,14 +122,11 @@ class AudioStreamService : Service() {
     }
 
     private fun adjustManualVolume(delta: Int) {
-        followPhoneVolume.set(false)
-        val next = (manualVolumePercent.get() + delta).coerceIn(0, 100)
-        manualVolumePercent.set(next)
-        effectiveVolumePercent.set(next)
+        val next = (streamVolumePercent.get() + delta).coerceIn(0, 100)
+        streamVolumePercent.set(next)
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_MANUAL_VOL, next)
-            .putBoolean("follow_phone_vol", false)
             .apply()
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification(currentIp, currentPort))
@@ -163,7 +157,7 @@ class AudioStreamService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val volPct = if (followPhoneVolume.get()) effectiveVolumePercent.get() else manualVolumePercent.get()
+        val volPct = streamVolumePercent.get()
 
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Cutlat Wi-Fi Audio • Vol $volPct%")
@@ -308,17 +302,8 @@ class AudioStreamService : Service() {
 
             val dgram = DatagramPacket(packetBuf, PACKET_BYTES, destAddr, targetPort)
 
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val maxStreamVol = maxOf(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-
             fun computeTargetGain(): Double {
-                val pct = if (followPhoneVolume.get()) {
-                    val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                    ((cur * 100) / maxStreamVol).coerceIn(0, 100)
-                } else {
-                    manualVolumePercent.get().coerceIn(0, 100)
-                }
-                effectiveVolumePercent.set(pct)
+                val pct = streamVolumePercent.get().coerceIn(0, 100)
                 if (pct <= 0) return 0.0
                 val norm = pct / 100.0
                 return norm * norm

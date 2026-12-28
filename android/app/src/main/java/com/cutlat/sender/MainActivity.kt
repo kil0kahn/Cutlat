@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -14,7 +13,6 @@ import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -27,7 +25,6 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "cutlat_sender_prefs"
         private const val KEY_IP = "target_ip"
         private const val KEY_PORT = "target_port"
-        private const val KEY_FOLLOW_VOL = "follow_phone_vol"
         private const val KEY_MANUAL_VOL = "manual_vol_pct"
         private const val DEFAULT_IP = "192.168.1.105"
         private const val DEFAULT_PORT = 9090
@@ -38,7 +35,6 @@ class MainActivity : Activity() {
 
     private lateinit var ipInput: EditText
     private lateinit var portInput: EditText
-    private lateinit var followVolCheck: CheckBox
     private lateinit var volLabel: TextView
     private lateinit var volSeekBar: SeekBar
     private lateinit var toggleButton: Button
@@ -55,16 +51,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        volumeControlStream = AudioManager.STREAM_MUSIC
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedIp = prefs.getString(KEY_IP, DEFAULT_IP) ?: DEFAULT_IP
         val savedPort = prefs.getInt(KEY_PORT, DEFAULT_PORT)
-        val savedFollowVol = prefs.getBoolean(KEY_FOLLOW_VOL, false)
         val savedManualVol = prefs.getInt(KEY_MANUAL_VOL, 80).coerceIn(0, 100)
 
-        AudioStreamService.followPhoneVolume.set(savedFollowVol)
-        AudioStreamService.manualVolumePercent.set(savedManualVol)
+        AudioStreamService.streamVolumePercent.set(savedManualVol)
 
         val dp = resources.displayMetrics.density
         val pad = (24 * dp).toInt()
@@ -107,20 +100,9 @@ class MainActivity : Activity() {
             isSingleLine = true
         }
 
-        followVolCheck = CheckBox(this).apply {
-            text = "Follow Phone Volume Buttons"
-            isChecked = savedFollowVol
-            setPadding(0, gap, 0, 0)
-            setOnCheckedChangeListener { _, isChecked ->
-                AudioStreamService.followPhoneVolume.set(isChecked)
-                prefs.edit().putBoolean(KEY_FOLLOW_VOL, isChecked).apply()
-                updateVolumeUi()
-            }
-        }
-
         volLabel = TextView(this).apply {
             text = "Stream Volume: $savedManualVol%"
-            setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
+            setPadding(0, gap, 0, (4 * dp).toInt())
         }
 
         volSeekBar = SeekBar(this).apply {
@@ -129,7 +111,7 @@ class MainActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
-                        AudioStreamService.manualVolumePercent.set(progress)
+                        AudioStreamService.streamVolumePercent.set(progress)
                         prefs.edit().putInt(KEY_MANUAL_VOL, progress).apply()
                         volLabel.text = "Stream Volume: $progress%"
                     }
@@ -168,7 +150,6 @@ class MainActivity : Activity() {
         root.addView(ipInput)
         root.addView(portLabel)
         root.addView(portInput)
-        root.addView(followVolCheck)
         root.addView(volLabel)
         root.addView(volSeekBar)
         root.addView(toggleButton, btnParams)
@@ -277,26 +258,11 @@ class MainActivity : Activity() {
     }
 
     private fun updateVolumeUi() {
-        val follow = AudioStreamService.followPhoneVolume.get()
-        if (followVolCheck.isChecked != follow) {
-            followVolCheck.isChecked = follow
-        }
-        volSeekBar.isEnabled = !follow
-        if (follow) {
-            val pct = if (AudioStreamService.isStreaming.get()) {
-                AudioStreamService.effectiveVolumePercent.get()
-            } else {
-                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                val maxV = maxOf(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                ((am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100) / maxV).coerceIn(0, 100)
-            }
+        val pct = AudioStreamService.streamVolumePercent.get()
+        if (volSeekBar.progress != pct) {
             volSeekBar.progress = pct
-            volLabel.text = "Stream Volume (Phone): $pct%"
-        } else {
-            val pct = AudioStreamService.manualVolumePercent.get()
-            volSeekBar.progress = pct
-            volLabel.text = "Stream Volume (Manual): $pct%"
         }
+        volLabel.text = "Stream Volume: $pct%"
     }
 
     private fun updateUiState() {
