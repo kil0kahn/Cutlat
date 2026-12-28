@@ -1,0 +1,72 @@
+name: Build Cutlat (Windows Receiver + Android Sender)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build Windows Receiver (MSVC x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile icon resources
+        shell: cmd
+        run: rc /nologo /fo resource.res resource.rc
+
+      - name: Compile standalone GUI+CLI EXE
+        shell: cmd
+        run: >
+          cl /O2 /EHsc /std:c++17 /MT /DUNICODE /D_UNICODE
+          linein_passthrough.cpp udp_receiver.cpp
+          resource.res
+          /Fe:linein_passthrough.exe
+          /link /SUBSYSTEM:WINDOWS
+          user32.lib gdi32.lib comctl32.lib comdlg32.lib
+          ole32.lib avrt.lib shell32.lib advapi32.lib ws2_32.lib
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linein_passthrough-win64
+          path: linein_passthrough.exe
+
+  build-android:
+    name: Build Android Sender APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/cutlat-sender-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutlat-sender-debug-apk
+          path: android/app/build/outputs/apk/debug/cutlat-sender-debug.apk
