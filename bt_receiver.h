@@ -34,8 +34,11 @@ struct BtTelemetry {
     uint32_t inSampleRate = 48000;
     uint64_t underruns    = 0;
     uint64_t overruns     = 0;
+    int avrcpVolumePct    = 100;
+    bool isPlaying        = false;
     std::wstring codecInfo;
     std::wstring peerAddr;
+    std::wstring nowPlaying;
 };
 
 class BtReceiver {
@@ -60,6 +63,9 @@ public:
 
     void SetTargetBufferMs(double ms);
     void SetTrimDb(double db);
+
+    // Send AVRCP / connection command to helper ("TOGGLE", "PLAY", "PAUSE", "NEXT", "PREV", "CONNECT", "DISCONNECT")
+    void SendCommand(const char* cmd);
 
     // Called from WASAPI render thread: pulls one stereo 64-bit frame (already trimmed)
     void PullFrame(double& outL, double& outR);
@@ -92,15 +98,20 @@ private:
     void* m_hStopEvent  = nullptr;
     void* m_hAudioPipe  = nullptr;
     void* m_hStdoutRead = nullptr;
+    void* m_hStdinWrite = nullptr;
     void* m_hChildProc  = nullptr;
     void* m_hJob        = nullptr;
 
+    std::mutex m_stdinMutex;
     std::thread m_pipeThread;
     std::thread m_stdoutThread;
 
     // Live-tunable parameters
     std::atomic<double>   m_targetBufferMs{ 25.0 };
     std::atomic<double>   m_trimGain{ 1.0 };
+    std::atomic<double>   m_avrcpTargetGain{ 1.0 };
+    std::atomic<int>      m_avrcpVolPct{ 100 };
+    std::atomic<bool>     m_isPlaying{ false };
     std::atomic<uint32_t> m_inSampleRate{ 48000 };
     std::atomic<bool>     m_resetRequested{ false };
 
@@ -121,6 +132,7 @@ private:
     double m_avgFill = 0.0;
     double m_piIntegrator = 0.0;
     double m_driftPpm = 0.0;
+    double m_avrcpSmoothGain = 1.0;
     uint32_t m_piSampleCounter = 0;
 
     // Telemetry
@@ -133,4 +145,5 @@ private:
     mutable std::mutex m_telemMutex;
     std::wstring m_codecInfo;
     std::wstring m_peerAddr;
+    std::wstring m_nowPlaying;
 };

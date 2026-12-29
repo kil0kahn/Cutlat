@@ -53,7 +53,7 @@
 static constexpr double kPi = 3.14159265358979323846;
 static constexpr double kSqrt2Inv = 0.70710678118654752440;
 static constexpr wchar_t kAppClass[] = L"LineInPassthroughWnd";
-static constexpr wchar_t kAppTitle[] = L"Line-In Passthrough & 2.1 DSP";
+static constexpr wchar_t kAppTitle[] = L"Cutlat Audio Bridge & 2.1 DSP";
 static constexpr wchar_t kTaskName[] = L"LineInPassthrough";
 static constexpr wchar_t kMutexName[] = L"Local\\LineInPassthrough_SingleInstance_V2";
 
@@ -68,10 +68,13 @@ static constexpr UINT IDI_APP_RUNNING    = 101;
 static constexpr UINT IDI_APP_STOPPED    = 102;
 
 // Tray menu IDs
-static constexpr UINT IDM_TRAY_SHOW   = 4001;
-static constexpr UINT IDM_TRAY_TOGGLE = 4002;
-static constexpr UINT IDM_TRAY_RELOAD = 4003;
-static constexpr UINT IDM_TRAY_EXIT   = 4004;
+static constexpr UINT IDM_TRAY_SHOW      = 4001;
+static constexpr UINT IDM_TRAY_TOGGLE    = 4002;
+static constexpr UINT IDM_TRAY_RELOAD    = 4003;
+static constexpr UINT IDM_TRAY_BT_TOGGLE = 4004;
+static constexpr UINT IDM_TRAY_BT_NEXT   = 4005;
+static constexpr UINT IDM_TRAY_BT_PREV   = 4006;
+static constexpr UINT IDM_TRAY_EXIT      = 4007;
 
 // Timer IDs
 static constexpr UINT_PTR IDT_TELEMETRY  = 1;
@@ -91,6 +94,11 @@ enum CtrlId {
     IDC_ED_WIFI_BUF,
     IDC_ED_WIFI_TRIM,
     IDC_BTN_APPLY_WIFI,
+    IDC_BTN_BT_CONNECT,
+    IDC_BTN_BT_PREV,
+    IDC_BTN_BT_PLAYPAUSE,
+    IDC_BTN_BT_NEXT,
+    IDC_ST_BT_TRACK,
     IDC_ST_WIFI_TELEM,
 
     IDC_CHK_DSP_EN,
@@ -1272,6 +1280,12 @@ public:
         return m_btReceiver.GetTelemetry();
     }
 
+    void SendBtCommand(const char* cmd) {
+        if (m_running.load(std::memory_order_acquire) && IsBtSession()) {
+            m_btReceiver.SendCommand(cmd);
+        }
+    }
+
 private:
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_stopRequested{ false };
@@ -2018,6 +2032,12 @@ struct GuiApp {
         EnableWindow(Ctrl(IDC_ED_WIFI_BUF),    isWireless);
         EnableWindow(Ctrl(IDC_ED_WIFI_TRIM),   isWireless);
         EnableWindow(Ctrl(IDC_BTN_APPLY_WIFI), running && isWireless);
+
+        bool btRunning = running && (src == InputSource::BluetoothA2dp);
+        EnableWindow(Ctrl(IDC_BTN_BT_CONNECT),   btRunning);
+        EnableWindow(Ctrl(IDC_BTN_BT_PREV),      btRunning);
+        EnableWindow(Ctrl(IDC_BTN_BT_PLAYPAUSE), btRunning);
+        EnableWindow(Ctrl(IDC_BTN_BT_NEXT),      btRunning);
     }
 
     void UpdateDspControlStates() {
@@ -2043,23 +2063,29 @@ struct GuiApp {
         if (trayAdded) {
             nid.uFlags = NIF_ICON | NIF_TIP;
             nid.hIcon  = running ? hIconRunSm : hIconStopSm;
-            wcscpy_s(nid.szTip, running ? L"Line-In Passthrough (Running)" : L"Line-In Passthrough (Stopped)");
+            wcscpy_s(nid.szTip, running ? L"Cutlat Audio Bridge (Running)" : L"Cutlat Audio Bridge (Stopped)");
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
     void UpdateTelemetryUi() {
         HWND st = Ctrl(IDC_ST_WIFI_TELEM);
+        HWND stTrack = Ctrl(IDC_ST_BT_TRACK);
         if (!st) return;
 
         InputSource uiSrc = GetSelectedSource();
         if (!engine.IsRunning()) {
+            if (stTrack) {
+                SetWindowTextW(stTrack, uiSrc == InputSource::BluetoothA2dp
+                    ? L"Now Playing: (Not connected)"
+                    : L"BT Controls: Select Bluetooth A2DP & press Start");
+            }
             if (uiSrc == InputSource::WifiUdp) {
                 SetWindowTextW(st, L"Wi-Fi: Stopped | Gap: - ms | Buf: - ms | Drift: - | L:0 Lt:0 U:0 O:0");
             } else if (uiSrc == InputSource::BluetoothA2dp) {
                 SetWindowTextW(st, L"BT A2DP: Stopped | Codec: - | Buf: - ms | Drift: - | U:0 O:0");
             } else {
-                SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In mode selected)");
+                SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In selected)");
             }
             return;
         }
@@ -2076,9 +2102,24 @@ struct GuiApp {
                 case BtTelemetry::State::Paused:    stateStr = L"Paused";    break;
                 default:                            stateStr = L"Stopped";   break;
             }
+            SetWindowTextW(Ctrl(IDC_BTN_BT_PLAYPAUSE), t.isPlaying ? L"Pause" : L"Play");
+            if (stTrack) {
+                std::wstring trackText = t.nowPlaying.empty()
+                    ? (t.peerAddr.empty() ? L"Now Playing: Waiting for phone..." : L"Now Playing: Connected (" + t.peerAddr + L")")
+                    : (L"Now Playing: " + t.nowPlaying);
+                SetWindowTextW(stTrack, trackText.c_str());
+            }
+            if (trayAdded && !t.nowPlaying.empty()) {
+                nid.uFlags = NIF_TIP;
+                std::wstring tip = L"Cutlat BT: " + t.nowPlaying;
+                if (tip.size() >= 127) tip.resize(126);
+                wcscpy_s(nid.szTip, tip.c_str());
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
             std::wostringstream oss;
             oss << L"BT: " << stateStr
-                << L" | " << (t.codecInfo.empty() ? L"No stream" : t.codecInfo)
+                << L" | " << (t.codecInfo.empty() ? L"Idle" : t.codecInfo)
+                << L" | Vol:" << t.avrcpVolumePct << L"%"
                 << L" | Buf: " << std::fixed << std::setprecision(1) << t.bufferCurMs << L"/" << t.bufferTargetMs << L" ms"
                 << L" | Drift: " << std::showpos << std::setprecision(0) << t.driftPpm << std::noshowpos << L" ppm"
                 << L" | U:" << t.underruns << L" O:" << t.overruns;
@@ -2086,8 +2127,11 @@ struct GuiApp {
             return;
         }
 
+        if (stTrack) {
+            SetWindowTextW(stTrack, L"BT Controls: Available in Bluetooth A2DP mode");
+        }
         if (!engine.IsWifiSession()) {
-            SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In mode running)");
+            SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In running)");
             return;
         }
 
@@ -2182,9 +2226,15 @@ struct GuiApp {
     void ShowTrayMenu() {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, IDM_TRAY_SHOW, L"Show Window");
-        AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE, engine.IsRunning() ? L"Stop Passthrough" : L"Start Passthrough");
+        AppendMenuW(menu, MF_STRING, IDM_TRAY_TOGGLE, engine.IsRunning() ? L"Stop Bridge" : L"Start Bridge");
         if (engine.IsRunning()) {
             AppendMenuW(menu, MF_STRING, IDM_TRAY_RELOAD, L"Reload DSP");
+            if (engine.IsBtSession()) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_BT_TOGGLE, L"BT: Play / Pause");
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_BT_NEXT,   L"BT: Next Track");
+                AppendMenuW(menu, MF_STRING, IDM_TRAY_BT_PREV,   L"BT: Previous Track");
+            }
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"Exit");
@@ -2212,89 +2262,95 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"Audio Source & Devices", BS_GROUPBOX, 12, 10, 636, 134);
 
         CreateCtrl(L"STATIC", L"Input Source:", 0, 24, 32, 96, 20);
-        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 124, 30, 124, 20, IDC_RAD_SRC_LINEIN);
-        CreateCtrl(L"BUTTON", L"Wi-Fi Audio (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 254, 30, 134, 20, IDC_RAD_SRC_WIFI);
-        CreateCtrl(L"BUTTON", L"Bluetooth A2DP (LDAC/aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 394, 30, 224, 20, IDC_RAD_SRC_BT);
+        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 124, 30, 122, 20, IDC_RAD_SRC_LINEIN);
+        CreateCtrl(L"BUTTON", L"Wi-Fi Audio (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 252, 30, 136, 20, IDC_RAD_SRC_WIFI);
+        CreateCtrl(L"BUTTON", L"Bluetooth A2DP (LDAC / aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 394, 30, 232, 20, IDC_RAD_SRC_BT);
 
-        CreateCtrl(L"STATIC", L"Input (Capture):", 0, 24, 60, 96, 20);
-        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 124, 56, 408, 220, IDC_CB_INPUT);
-        CreateCtrl(L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, 540, 55, 76, 24, IDC_BTN_REFRESH);
+        CreateCtrl(L"STATIC", L"Capture Device:", 0, 24, 60, 96, 20);
+        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 124, 56, 420, 220, IDC_CB_INPUT);
+        CreateCtrl(L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, 552, 55, 80, 24, IDC_BTN_REFRESH);
 
-        CreateCtrl(L"STATIC", L"Output (Render):", 0, 24, 88, 96, 20);
-        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 124, 84, 408, 220, IDC_CB_OUTPUT);
+        CreateCtrl(L"STATIC", L"Output Device:", 0, 24, 88, 96, 20);
+        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 124, 84, 508, 220, IDC_CB_OUTPUT);
 
-        CreateCtrl(L"BUTTON", L"Exclusive Capture (Input ~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 124, 114, 210, 20, IDC_CHK_EXCL_IN);
-        CreateCtrl(L"BUTTON", L"Exclusive Output (bypasses EAPO-XT)", BS_AUTOCHECKBOX | WS_TABSTOP, 344, 114, 260, 20, IDC_CHK_EXCL_OUT);
+        CreateCtrl(L"BUTTON", L"Exclusive Capture (~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 124, 114, 196, 20, IDC_CHK_EXCL_IN);
+        CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_AUTOCHECKBOX | WS_TABSTOP, 344, 114, 280, 20, IDC_CHK_EXCL_OUT);
 
-        // --- Group 1B: Wireless Audio Bridge Settings & Telemetry (y: 152..230) ---
-        CreateCtrl(L"BUTTON", L"Wireless Bridge (Wi-Fi UDP / Bluetooth A2DP)", BS_GROUPBOX, 12, 152, 636, 78);
+        // --- Group 2: Wireless Bridge (Wi-Fi UDP / Bluetooth A2DP) (y: 152..262) ---
+        CreateCtrl(L"BUTTON", L"Wireless Bridge (Wi-Fi UDP / Bluetooth A2DP)", BS_GROUPBOX, 12, 152, 636, 110);
 
-        CreateCtrl(L"STATIC", L"UDP Port:", 0, 24, 176, 58, 20);
-        CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 173, 56, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"UDP Port:", 0, 24, 176, 62, 20);
+        CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 90, 173, 56, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Jitter Buffer (ms):", 0, 154, 176, 102, 20);
-        CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 258, 173, 54, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Jitter Buffer (ms):", 0, 162, 176, 100, 20);
+        CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 266, 173, 54, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Input Trim (dB):", 0, 326, 176, 92, 20);
-        CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 420, 173, 56, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Input Trim (dB):", 0, 336, 176, 92, 20);
+        CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 432, 173, 56, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"BUTTON", L"Apply Live", BS_PUSHBUTTON | WS_TABSTOP, 492, 172, 124, 24, IDC_BTN_APPLY_WIFI);
+        CreateCtrl(L"BUTTON", L"Apply Live", BS_PUSHBUTTON | WS_TABSTOP, 504, 172, 128, 24, IDC_BTN_APPLY_WIFI);
 
-        CreateCtrl(L"STATIC", L"State: Stopped", SS_NOPREFIX, 24, 204, 612, 18, IDC_ST_WIFI_TELEM, 0, true);
+        CreateCtrl(L"BUTTON", L"Connect", BS_PUSHBUTTON | WS_TABSTOP, 24, 203, 66, 24, IDC_BTN_BT_CONNECT);
+        CreateCtrl(L"BUTTON", L"Prev", BS_PUSHBUTTON | WS_TABSTOP, 94, 203, 48, 24, IDC_BTN_BT_PREV);
+        CreateCtrl(L"BUTTON", L"Play", BS_PUSHBUTTON | WS_TABSTOP, 146, 203, 60, 24, IDC_BTN_BT_PLAYPAUSE);
+        CreateCtrl(L"BUTTON", L"Next", BS_PUSHBUTTON | WS_TABSTOP, 210, 203, 48, 24, IDC_BTN_BT_NEXT);
+        CreateCtrl(L"STATIC", L"Now Playing: (Not connected)", SS_NOPREFIX | SS_ENDELLIPSIS, 268, 207, 364, 18, IDC_ST_BT_TRACK);
 
-        // --- Group 2: Built-in 2.1 DSP & Calibration (y: 238..484) ---
-        CreateCtrl(L"BUTTON", L"Built-in 2.1 DSP (64-bit LR4 Crossover, EAPO Calibration, Delay)", BS_GROUPBOX, 12, 238, 636, 246);
+        CreateCtrl(L"STATIC", L"State: Stopped", SS_NOPREFIX | SS_ENDELLIPSIS, 24, 236, 612, 18, IDC_ST_WIFI_TELEM, 0, true);
 
-        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 262, 175, 20, IDC_CHK_DSP_EN);
-        CreateCtrl(L"STATIC", L"(Maps stereo -> FL/FR HP + mono LFE LP on 5.1 output)", 0, 204, 264, 400, 18);
+        // --- Group 3: Built-in 2.1 DSP & Calibration (y: 270..514) ---
+        CreateCtrl(L"BUTTON", L"Built-in 2.1 DSP (64-bit LR4 Crossover, EAPO Calibration, Delay)", BS_GROUPBOX, 12, 270, 636, 244);
 
-        CreateCtrl(L"STATIC", L"Crossover (Hz):", 0, 24, 294, 92, 20);
-        CreateCtrl(L"EDIT", L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 120, 291, 64, 22, IDC_ED_XO_HZ, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 294, 175, 20, IDC_CHK_DSP_EN);
+        CreateCtrl(L"STATIC", L"(Stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output)", 0, 204, 296, 420, 18);
 
-        CreateCtrl(L"STATIC", L"Sub Preamp (dB):", 0, 204, 294, 102, 20);
-        CreateCtrl(L"EDIT", L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 310, 291, 64, 22, IDC_ED_SUB_PREAMP, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Crossover (Hz):", 0, 24, 326, 94, 20);
+        CreateCtrl(L"EDIT", L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 124, 323, 64, 22, IDC_ED_XO_HZ, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Master Trim (dB):", 0, 396, 294, 102, 20);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 502, 291, 64, 22, IDC_ED_MASTER_TRIM, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Sub Preamp (dB):", 0, 212, 326, 102, 20);
+        CreateCtrl(L"EDIT", L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 318, 323, 64, 22, IDC_ED_SUB_PREAMP, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"LR Delay (ms):", 0, 24, 326, 92, 20);
-        CreateCtrl(L"EDIT", L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 120, 323, 64, 22, IDC_ED_LR_DELAY, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Master Trim (dB):", 0, 412, 326, 102, 20);
+        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 518, 323, 64, 22, IDC_ED_MASTER_TRIM, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Sub Delay (ms):", 0, 204, 326, 102, 20);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 310, 323, 64, 22, IDC_ED_SUB_DELAY, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"LR Delay (ms):", 0, 24, 358, 94, 20);
+        CreateCtrl(L"EDIT", L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 124, 355, 64, 22, IDC_ED_LR_DELAY, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 358, 102, 20, IDC_CHK_LR_HS);
-        CreateCtrl(L"STATIC", L"Freq (Hz):", 0, 134, 360, 60, 20);
-        CreateCtrl(L"EDIT", L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 198, 357, 68, 22, IDC_ED_LR_HS_FREQ, WS_EX_CLIENTEDGE);
-        CreateCtrl(L"STATIC", L"Gain (dB):", 0, 286, 360, 62, 20);
-        CreateCtrl(L"EDIT", L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 352, 357, 64, 22, IDC_ED_LR_HS_GAIN, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Sub Delay (ms):", 0, 212, 358, 102, 20);
+        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 318, 355, 64, 22, IDC_ED_SUB_DELAY, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"LR EQ File (.txt):", 0, 24, 392, 96, 20);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 124, 389, 356, 22, IDC_ED_LR_EQ, WS_EX_CLIENTEDGE);
-        CreateCtrl(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, 486, 388, 70, 24, IDC_BTN_BROWSE_LR);
-        CreateCtrl(L"BUTTON", L"Clear", BS_PUSHBUTTON | WS_TABSTOP, 560, 388, 56, 24, IDC_BTN_CLEAR_LR);
+        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 390, 102, 20, IDC_CHK_LR_HS);
+        CreateCtrl(L"STATIC", L"Freq (Hz):", 0, 138, 392, 60, 20);
+        CreateCtrl(L"EDIT", L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 202, 389, 68, 22, IDC_ED_LR_HS_FREQ, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"STATIC", L"Gain (dB):", 0, 294, 392, 62, 20);
+        CreateCtrl(L"EDIT", L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 360, 389, 64, 22, IDC_ED_LR_HS_GAIN, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Sub EQ File (.txt):", 0, 24, 422, 96, 20);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 124, 419, 356, 22, IDC_ED_SUB_EQ, WS_EX_CLIENTEDGE);
-        CreateCtrl(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, 486, 418, 70, 24, IDC_BTN_BROWSE_SUB);
-        CreateCtrl(L"BUTTON", L"Clear", BS_PUSHBUTTON | WS_TABSTOP, 560, 418, 56, 24, IDC_BTN_CLEAR_SUB);
+        CreateCtrl(L"STATIC", L"LR EQ File (.txt):", 0, 24, 424, 96, 20);
+        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 124, 421, 366, 22, IDC_ED_LR_EQ, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, 496, 420, 72, 24, IDC_BTN_BROWSE_LR);
+        CreateCtrl(L"BUTTON", L"Clear", BS_PUSHBUTTON | WS_TABSTOP, 574, 420, 58, 24, IDC_BTN_CLEAR_LR);
 
-        CreateCtrl(L"BUTTON", L"Apply / Reload DSP Live", BS_PUSHBUTTON | WS_TABSTOP, 446, 450, 170, 26, IDC_BTN_RELOAD_DSP);
+        CreateCtrl(L"STATIC", L"Sub EQ File (.txt):", 0, 24, 454, 96, 20);
+        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 124, 451, 366, 22, IDC_ED_SUB_EQ, WS_EX_CLIENTEDGE);
+        CreateCtrl(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, 496, 450, 72, 24, IDC_BTN_BROWSE_SUB);
+        CreateCtrl(L"BUTTON", L"Clear", BS_PUSHBUTTON | WS_TABSTOP, 574, 450, 58, 24, IDC_BTN_CLEAR_SUB);
 
-        // --- Group 3: Controls & Startup (y: 492..574) ---
-        CreateCtrl(L"BUTTON", L"Control & Auto-Start", BS_GROUPBOX, 12, 492, 636, 82);
+        CreateCtrl(L"BUTTON", L"Apply / Reload DSP Live", BS_PUSHBUTTON | WS_TABSTOP, 462, 482, 170, 26, IDC_BTN_RELOAD_DSP);
 
-        CreateCtrl(L"BUTTON", L"Start", BS_PUSHBUTTON | WS_TABSTOP, 24, 514, 108, 28, IDC_BTN_START_STOP);
-        CreateCtrl(L"BUTTON", L"Save Settings", BS_PUSHBUTTON | WS_TABSTOP, 140, 514, 108, 28, IDC_BTN_SAVE);
-        CreateCtrl(L"BUTTON", L"Hide to Tray", BS_PUSHBUTTON | WS_TABSTOP, 256, 514, 108, 28, IDC_BTN_TRAY);
-        CreateCtrl(L"BUTTON", L"Install Startup Task", BS_PUSHBUTTON | WS_TABSTOP, 372, 514, 156, 28, IDC_BTN_TASK);
+        // --- Group 4: Controls & Auto-Start (y: 522..604) ---
+        CreateCtrl(L"BUTTON", L"Control & Auto-Start", BS_GROUPBOX, 12, 522, 636, 82);
 
-        CreateCtrl(L"BUTTON", L"Close to tray", BS_AUTOCHECKBOX | WS_TABSTOP, 534, 518, 108, 20, IDC_CHK_CLOSE_TRAY);
-        CreateCtrl(L"STATIC", L"Task Scheduler: Checking...", 0, 24, 550, 590, 18, IDC_ST_TASK_STATUS);
+        CreateCtrl(L"BUTTON", L"Start", BS_PUSHBUTTON | WS_TABSTOP, 24, 544, 108, 28, IDC_BTN_START_STOP);
+        CreateCtrl(L"BUTTON", L"Save Settings", BS_PUSHBUTTON | WS_TABSTOP, 140, 544, 108, 28, IDC_BTN_SAVE);
+        CreateCtrl(L"BUTTON", L"Hide to Tray", BS_PUSHBUTTON | WS_TABSTOP, 256, 544, 108, 28, IDC_BTN_TRAY);
+        CreateCtrl(L"BUTTON", L"Install Startup Task", BS_PUSHBUTTON | WS_TABSTOP, 372, 544, 152, 28, IDC_BTN_TASK);
 
-        // --- Status Log (y: 582..724) ---
+        CreateCtrl(L"BUTTON", L"Close to tray", BS_AUTOCHECKBOX | WS_TABSTOP, 534, 548, 104, 20, IDC_CHK_CLOSE_TRAY);
+        CreateCtrl(L"STATIC", L"Task Scheduler: Checking...", 0, 24, 580, 608, 18, IDC_ST_TASK_STATUS);
+
+        // --- Status Log (y: 612..746) ---
         CreateCtrl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                   12, 582, 636, 142, IDC_ED_LOG, WS_EX_CLIENTEDGE, true);
+                   12, 612, 636, 134, IDC_ED_LOG, WS_EX_CLIENTEDGE, true);
     }
 };
 
@@ -2365,6 +2421,25 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         g_app->engine.UpdateWifiLive(g_app->cfg);
                     }
                     g_app->UpdateTelemetryUi();
+                    break;
+
+                case IDC_BTN_BT_CONNECT:
+                    g_app->engine.SendBtCommand("CONNECT");
+                    break;
+
+                case IDC_BTN_BT_PLAYPAUSE:
+                case IDM_TRAY_BT_TOGGLE:
+                    g_app->engine.SendBtCommand("TOGGLE");
+                    break;
+
+                case IDC_BTN_BT_NEXT:
+                case IDM_TRAY_BT_NEXT:
+                    g_app->engine.SendBtCommand("NEXT");
+                    break;
+
+                case IDC_BTN_BT_PREV:
+                case IDM_TRAY_BT_PREV:
+                    g_app->engine.SendBtCommand("PREV");
                     break;
 
                 case IDC_BTN_REFRESH:
@@ -2720,7 +2795,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{ 0, 0, MulDiv(660, dpi, 96), MulDiv(736, dpi, 96) };
+    RECT rc{ 0, 0, MulDiv(660, dpi, 96), MulDiv(758, dpi, 96) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(

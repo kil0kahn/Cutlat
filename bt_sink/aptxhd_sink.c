@@ -66,13 +66,109 @@ static uint8_t sdp_avrcp_target_service_buffer[180];
 static uint8_t sdp_avrcp_controller_service_buffer[220];
 static btstack_packet_callback_registration_t hci_event_cb;
 
-/* Pairing / Auto-reconnect state */
+/* Pairing / Auto-reconnect / AVRCP state */
 static int g_auto_connect = 1;
 static int g_a2dp_connected = 0;
 static uint16_t g_a2dp_cid = 0;
+static uint16_t g_avrcp_cid = 0;
+static int g_avrcp_playing = 0;
+static char g_track_title[128] = "";
+static char g_track_artist[128] = "";
 static bd_addr_t g_last_peer_addr;
 static int g_has_last_peer = 0;
 static btstack_timer_source_t g_reconnect_timer;
+static btstack_timer_source_t g_cmd_poll_timer;
+
+/* Stdin control commands from Cutlat Windows GUI */
+enum {
+    CMD_NONE = 0,
+    CMD_PLAY,
+    CMD_PAUSE,
+    CMD_TOGGLE,
+    CMD_NEXT,
+    CMD_PREV,
+    CMD_CONNECT,
+    CMD_DISCONNECT
+};
+static volatile LONG g_pending_cmd = CMD_NONE;
+
+static void emit_track_status(void) {
+    if (g_track_artist[0] && g_track_title[0]) {
+        printf("BT_STATUS: TRACK %s - %s\n", g_track_artist, g_track_title);
+    } else if (g_track_title[0]) {
+        printf("BT_STATUS: TRACK %s\n", g_track_title);
+    } else {
+        printf("BT_STATUS: TRACK \n");
+    }
+}
+
+static DWORD WINAPI stdin_cmd_thread_proc(LPVOID arg) {
+    (void)arg;
+    char line[128];
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ')) {
+            line[--len] = '\0';
+        }
+        if (strcmp(line, "PLAY") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_PLAY);
+        } else if (strcmp(line, "PAUSE") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_PAUSE);
+        } else if (strcmp(line, "TOGGLE") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_TOGGLE);
+        } else if (strcmp(line, "NEXT") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_NEXT);
+        } else if (strcmp(line, "PREV") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_PREV);
+        } else if (strcmp(line, "CONNECT") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_CONNECT);
+        } else if (strcmp(line, "DISCONNECT") == 0) {
+            InterlockedExchange(&g_pending_cmd, CMD_DISCONNECT);
+        }
+    }
+    return 0;
+}
+
+static void cmd_poll_timer_handler(btstack_timer_source_t *ts) {
+    LONG cmd = InterlockedExchange(&g_pending_cmd, CMD_NONE);
+    if (cmd != CMD_NONE) {
+        switch (cmd) {
+            case CMD_PLAY:
+                if (g_avrcp_cid) avrcp_controller_play(g_avrcp_cid);
+                break;
+            case CMD_PAUSE:
+                if (g_avrcp_cid) avrcp_controller_pause(g_avrcp_cid);
+                break;
+            case CMD_TOGGLE:
+                if (g_avrcp_cid) {
+                    if (g_avrcp_playing) avrcp_controller_pause(g_avrcp_cid);
+                    else avrcp_controller_play(g_avrcp_cid);
+                }
+                break;
+            case CMD_NEXT:
+                if (g_avrcp_cid) avrcp_controller_forward(g_avrcp_cid);
+                break;
+            case CMD_PREV:
+                if (g_avrcp_cid) avrcp_controller_backward(g_avrcp_cid);
+                break;
+            case CMD_CONNECT:
+                if (!g_a2dp_connected && g_has_last_peer) {
+                    printf("A2DP Sink: Manual connect to %s...\n", bd_addr_to_str(g_last_peer_addr));
+                    a2dp_sink_establish_stream(g_last_peer_addr, &g_a2dp_cid);
+                }
+                break;
+            case CMD_DISCONNECT:
+                if (g_a2dp_connected && g_a2dp_cid) {
+                    a2dp_sink_disconnect(g_a2dp_cid);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    btstack_run_loop_set_timer(ts, 100);
+    btstack_run_loop_add_timer(ts);
+}
 
 static void get_last_device_file_path(char *out, size_t cap) {
     char exe[MAX_PATH];
@@ -213,10 +309,75 @@ static void handle_l2cap_media_data_packet(uint8_t seid, uint8_t *packet, uint16
 }
 
 static void avrcp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
-    (void)packet_type;
     (void)channel;
-    (void)packet;
     (void)size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+    if (hci_event_packet_get_type(packet) != HCI_EVENT_AVRCP_META) return;
+
+    uint8_t subevent = packet[2];
+    switch (subevent) {
+        case AVRCP_SUBEVENT_CONNECTION_ESTABLISHED: {
+            uint8_t status = avrcp_subevent_connection_established_get_status(packet);
+            if (status == ERROR_CODE_SUCCESS) {
+                g_avrcp_cid = avrcp_subevent_connection_established_get_avrcp_cid(packet);
+                avrcp_controller_enable_notification(g_avrcp_cid, AVRCP_NOTIFICATION_EVENT_PLAYBACK_STATUS_CHANGED);
+                avrcp_controller_enable_notification(g_avrcp_cid, AVRCP_NOTIFICATION_EVENT_TRACK_CHANGED);
+                avrcp_controller_get_now_playing_info(g_avrcp_cid);
+            }
+            break;
+        }
+        case AVRCP_SUBEVENT_CONNECTION_RELEASED:
+            g_avrcp_cid = 0;
+            g_avrcp_playing = 0;
+            g_track_title[0] = '\0';
+            g_track_artist[0] = '\0';
+            emit_track_status();
+            break;
+        case AVRCP_SUBEVENT_NOTIFICATION_TRACK_CHANGED:
+            g_track_title[0] = '\0';
+            g_track_artist[0] = '\0';
+            if (g_avrcp_cid) {
+                avrcp_controller_get_now_playing_info(g_avrcp_cid);
+            }
+            break;
+        case AVRCP_SUBEVENT_NOW_PLAYING_TITLE_INFO: {
+            uint8_t len = avrcp_subevent_now_playing_title_info_get_value_len(packet);
+            if (len > 0) {
+                if (len >= sizeof(g_track_title)) len = (uint8_t)(sizeof(g_track_title) - 1);
+                memcpy(g_track_title, avrcp_subevent_now_playing_title_info_get_value(packet), len);
+                g_track_title[len] = '\0';
+                emit_track_status();
+            }
+            break;
+        }
+        case AVRCP_SUBEVENT_NOW_PLAYING_ARTIST_INFO: {
+            uint8_t len = avrcp_subevent_now_playing_artist_info_get_value_len(packet);
+            if (len > 0) {
+                if (len >= sizeof(g_track_artist)) len = (uint8_t)(sizeof(g_track_artist) - 1);
+                memcpy(g_track_artist, avrcp_subevent_now_playing_artist_info_get_value(packet), len);
+                g_track_artist[len] = '\0';
+                emit_track_status();
+            }
+            break;
+        }
+        case AVRCP_SUBEVENT_NOTIFICATION_PLAYBACK_STATUS_CHANGED: {
+            uint8_t pb = avrcp_subevent_notification_playback_status_changed_get_play_status(packet);
+            g_avrcp_playing = (pb == AVRCP_PLAYBACK_STATUS_PLAYING) ? 1 : 0;
+            printf("BT_STATUS: PLAYSTATE %s\n", g_avrcp_playing ? "Playing" : "Paused");
+            break;
+        }
+        case AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED: {
+            uint8_t vol = avrcp_subevent_notification_volume_changed_get_absolute_volume(packet);
+            if (vol > 127) vol = 127;
+            if (g_avrcp_cid) {
+                avrcp_target_volume_changed(g_avrcp_cid, vol);
+            }
+            printf("BT_STATUS: VOL %u\n", (unsigned int)vol);
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 static uint32_t parse_ldac_sample_rate(uint8_t freq_byte) {
@@ -305,15 +466,23 @@ static void a2dp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
             break;
         }
         case A2DP_SUBEVENT_STREAM_STARTED:
+            /* Disable Sniff Mode during active playback for max LDAC 660-990 kbps stability */
+            gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
+            g_avrcp_playing = 1;
             printf("BT_STATUS: STREAMING\n");
             g_ldac_last_bitrate = 0;
             wasapi_out_reset();
             break;
         case A2DP_SUBEVENT_STREAM_SUSPENDED:
+            /* Re-enable Sniff Mode on pause to save phone battery */
+            gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH | LM_LINK_POLICY_ENABLE_SNIFF_MODE);
+            g_avrcp_playing = 0;
             printf("BT_STATUS: PAUSED\n");
             wasapi_out_reset();
             break;
         case A2DP_SUBEVENT_STREAM_RELEASED:
+            gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH | LM_LINK_POLICY_ENABLE_SNIFF_MODE);
+            g_avrcp_playing = 0;
             printf("BT_STATUS: PAUSED\n");
             g_ldac_last_bitrate = 0;
             wasapi_out_reset();
@@ -474,6 +643,12 @@ int btstack_main(int argc, const char *argv[]) {
     gap_set_class_of_device(0x240418);
     gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH | LM_LINK_POLICY_ENABLE_SNIFF_MODE);
     gap_set_allow_role_switch(true);
+
+    /* Start stdin command reader & 100 ms BTstack poll timer for Cutlat media/connect controls */
+    CreateThread(NULL, 0, stdin_cmd_thread_proc, NULL, 0, NULL);
+    btstack_run_loop_set_timer_handler(&g_cmd_poll_timer, &cmd_poll_timer_handler);
+    btstack_run_loop_set_timer(&g_cmd_poll_timer, 100);
+    btstack_run_loop_add_timer(&g_cmd_poll_timer);
 
     hci_power_control(HCI_POWER_ON);
     return 0;

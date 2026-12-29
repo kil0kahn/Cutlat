@@ -11,8 +11,8 @@ android {
         applicationId = "com.cutlat.sender"
         minSdk = 29
         targetSdk = 33
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     signingConfigs {

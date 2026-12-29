@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <sstream>
@@ -138,8 +139,12 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
     m_avgFill = m_targetBufferMs.load(std::memory_order_relaxed) * 48.0;
     m_piIntegrator = 0.0;
     m_driftPpm = 0.0;
+    m_avrcpSmoothGain = 1.0;
     m_piSampleCounter = 0;
 
+    m_avrcpTargetGain.store(1.0, std::memory_order_relaxed);
+    m_avrcpVolPct.store(100, std::memory_order_relaxed);
+    m_isPlaying.store(false, std::memory_order_relaxed);
     m_streamActive.store(false, std::memory_order_relaxed);
     m_telemDriftPpm.store(0.0, std::memory_order_relaxed);
     m_underruns.store(0, std::memory_order_relaxed);
@@ -148,6 +153,7 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
         std::lock_guard<std::mutex> lk(m_telemMutex);
         m_codecInfo.clear();
         m_peerAddr.clear();
+        m_nowPlaying.clear();
     }
 
     HANDLE hStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -175,7 +181,7 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
     }
     m_hAudioPipe = hAudioPipe;
 
-    // 2. Create stdout pipe for live telemetry / log forwarding
+    // 2. Create stdout & stdin pipes for live telemetry and AVRCP media/connect commands
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -187,6 +193,15 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
     }
     SetHandleInformation(hStdoutRd, HANDLE_FLAG_INHERIT, 0);
     m_hStdoutRead = hStdoutRd;
+
+    HANDLE hStdinRd = nullptr, hStdinWr = nullptr;
+    if (!CreatePipe(&hStdinRd, &hStdinWr, &sa, 0)) {
+        CloseHandle(hStdoutWr);
+        Stop();
+        return false;
+    }
+    SetHandleInformation(hStdinWr, HANDLE_FLAG_INHERIT, 0);
+    m_hStdinWrite = hStdinWr;
 
     // 3. Create Job Object so helper is guaranteed to exit if Cutlat closes/crashes
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
@@ -209,7 +224,7 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = hStdoutWr;
     si.hStdError  = hStdoutWr;
-    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput  = hStdinRd;
 
     PROCESS_INFORMATION pi{};
     BOOL created = CreateProcessW(
@@ -225,6 +240,7 @@ bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
         &pi
     );
     CloseHandle(hStdoutWr);
+    CloseHandle(hStdinRd);
 
     if (!created) {
         if (m_logCb) {
@@ -292,6 +308,13 @@ void BtReceiver::Stop() {
         CloseHandle(static_cast<HANDLE>(m_hStdoutRead));
         m_hStdoutRead = nullptr;
     }
+    {
+        std::lock_guard<std::mutex> lk(m_stdinMutex);
+        if (m_hStdinWrite) {
+            CloseHandle(static_cast<HANDLE>(m_hStdinWrite));
+            m_hStdinWrite = nullptr;
+        }
+    }
     if (m_hStopEvent) {
         CloseHandle(static_cast<HANDLE>(m_hStopEvent));
         m_hStopEvent = nullptr;
@@ -299,7 +322,18 @@ void BtReceiver::Stop() {
 
     m_running.store(false, std::memory_order_release);
     m_streamActive.store(false, std::memory_order_relaxed);
+    m_isPlaying.store(false, std::memory_order_relaxed);
     m_state.store(static_cast<int>(BtTelemetry::State::Stopped), std::memory_order_relaxed);
+}
+
+void BtReceiver::SendCommand(const char* cmd) {
+    if (!cmd || !cmd[0]) return;
+    std::lock_guard<std::mutex> lk(m_stdinMutex);
+    if (!m_hStdinWrite) return;
+    std::string line(cmd);
+    line.push_back('\n');
+    DWORD written = 0;
+    WriteFile(static_cast<HANDLE>(m_hStdinWrite), line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
 }
 
 void BtReceiver::HandleStatusLine(const std::string& line) {
@@ -328,18 +362,38 @@ void BtReceiver::HandleStatusLine(const std::string& line) {
             if (m_logCb) m_logCb(L"[BT A2DP] Codec: " + info);
         } else if (payload.rfind("STREAMING", 0) == 0) {
             m_streamActive.store(true, std::memory_order_relaxed);
+            m_isPlaying.store(true, std::memory_order_relaxed);
             m_state.store(static_cast<int>(BtTelemetry::State::Streaming), std::memory_order_relaxed);
         } else if (payload.rfind("PAUSED", 0) == 0) {
             m_streamActive.store(false, std::memory_order_relaxed);
+            m_isPlaying.store(false, std::memory_order_relaxed);
             m_resetRequested.store(true, std::memory_order_release);
             m_state.store(static_cast<int>(BtTelemetry::State::Paused), std::memory_order_relaxed);
+        } else if (payload.rfind("PLAYSTATE ", 0) == 0) {
+            bool playing = (payload.substr(10) == "Playing");
+            m_isPlaying.store(playing, std::memory_order_relaxed);
+        } else if (payload.rfind("TRACK ", 0) == 0) {
+            std::wstring track = Utf8ToWide(payload.substr(6));
+            std::lock_guard<std::mutex> lk(m_telemMutex);
+            m_nowPlaying = track;
+        } else if (payload.rfind("VOL ", 0) == 0) {
+            int vol = std::clamp(std::atoi(payload.substr(4).c_str()), 0, 127);
+            int pct = (vol * 100 + 63) / 127;
+            double norm = static_cast<double>(vol) / 127.0;
+            double gain = (vol == 0) ? 0.0 : (norm * norm);
+            m_avrcpVolPct.store(pct, std::memory_order_relaxed);
+            m_avrcpTargetGain.store(gain, std::memory_order_relaxed);
         } else if (payload.rfind("DISCONNECTED", 0) == 0) {
             m_streamActive.store(false, std::memory_order_relaxed);
+            m_isPlaying.store(false, std::memory_order_relaxed);
             m_resetRequested.store(true, std::memory_order_release);
+            m_avrcpVolPct.store(100, std::memory_order_relaxed);
+            m_avrcpTargetGain.store(1.0, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(m_telemMutex);
                 m_codecInfo.clear();
                 m_peerAddr.clear();
+                m_nowPlaying.clear();
             }
             m_state.store(static_cast<int>(BtTelemetry::State::Ready), std::memory_order_relaxed);
             if (m_logCb) m_logCb(L"[BT A2DP] Disconnected (ready for reconnect).");
@@ -606,9 +660,12 @@ void BtReceiver::PullFrame(double& outL, double& outR) {
     double l = Hermite4(m_histL[0], m_histL[1], m_histL[2], m_histL[3], m_frac);
     double r = Hermite4(m_histR[0], m_histR[1], m_histR[2], m_histR[3], m_frac);
 
-    double trim = m_trimGain.load(std::memory_order_relaxed);
-    outL = std::clamp(l * trim, -1.0, 1.0);
-    outR = std::clamp(r * trim, -1.0, 1.0);
+    // Smooth click-free 64-bit AVRCP Absolute Volume + BT Trim applied before 2.1 DSP
+    double targetVolGain = m_avrcpTargetGain.load(std::memory_order_relaxed);
+    m_avrcpSmoothGain += (targetVolGain - m_avrcpSmoothGain) * 0.005;
+    double totalGain = m_trimGain.load(std::memory_order_relaxed) * m_avrcpSmoothGain;
+    outL = std::clamp(l * totalGain, -1.0, 1.0);
+    outR = std::clamp(r * totalGain, -1.0, 1.0);
 }
 
 BtTelemetry BtReceiver::GetTelemetry() const {
@@ -619,6 +676,8 @@ BtTelemetry BtReceiver::GetTelemetry() const {
     t.inSampleRate   = m_inSampleRate.load(std::memory_order_relaxed);
     t.underruns      = m_underruns.load(std::memory_order_relaxed);
     t.overruns       = m_overruns.load(std::memory_order_relaxed);
+    t.avrcpVolumePct = m_avrcpVolPct.load(std::memory_order_relaxed);
+    t.isPlaying      = m_isPlaying.load(std::memory_order_relaxed);
 
     uint64_t w = m_writePos.load(std::memory_order_acquire);
     uint64_t r = m_readPos.load(std::memory_order_acquire);
@@ -628,8 +687,9 @@ BtTelemetry BtReceiver::GetTelemetry() const {
 
     {
         std::lock_guard<std::mutex> lk(m_telemMutex);
-        t.codecInfo = m_codecInfo;
-        t.peerAddr  = m_peerAddr;
+        t.codecInfo  = m_codecInfo;
+        t.peerAddr   = m_peerAddr;
+        t.nowPlaying = m_nowPlaying;
     }
     return t;
 }
