@@ -1,4 +1,4 @@
-name: Build Cutlat (Windows Receiver + Android Sender)
+name: Build Cutlat (Windows + BT A2DP Sink + Android Sender)
 
 on:
   push:
@@ -6,9 +6,118 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
-    name: Build Windows Receiver (MSVC x64)
+  build-bt-sink:
+    name: Build WinUSB LDAC / aptX HD Sink (MinGW64)
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            make
+            curl
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkg-config
+            python3
+
+      - name: Build libfreeaptx (static)
+        run: |
+          mkdir -p deps dist
+          if [ ! -d deps/libfreeaptx ]; then
+            git clone --depth 1 https://github.com/regularhunter/libfreeaptx.git deps/libfreeaptx
+          fi
+          cd deps/libfreeaptx
+          gcc -O3 -I. -c freeaptx.c -o freeaptx.o
+          ar rcs libfreeaptx.a freeaptx.o
+
+      - name: Build Open-Vela libldac (with decoder)
+        run: |
+          if [ ! -d deps/libldac ]; then
+            git clone --depth 1 https://github.com/open-vela/external_libldac.git deps/libldac
+          fi
+          mkdir -p deps/compat
+          cat << 'EOF' > deps/compat/endian.h
+          #ifndef _COMPAT_ENDIAN_H
+          #define _COMPAT_ENDIAN_H
+          #define __LITTLE_ENDIAN 1234
+          #define __BIG_ENDIAN    4321
+          #define __BYTE_ORDER    __LITTLE_ENDIAN
+          #define LITTLE_ENDIAN   __LITTLE_ENDIAN
+          #define BIG_ENDIAN      __BIG_ENDIAN
+          #define BYTE_ORDER      __BYTE_ORDER
+          #endif
+          EOF
+          LDAC_INC=$(dirname "$(find deps/libldac -name ldacBT.h | head -n 1)")
+          LDAC_SRC=$(dirname "$(find deps/libldac -name ldacBT.c | head -n 1)")
+          gcc -O3 -Ideps/compat -I"$LDAC_INC" -I"$LDAC_SRC" -c "$LDAC_SRC/ldaclib.c" -o deps/ldaclib.o
+          gcc -O3 -Ideps/compat -I"$LDAC_INC" -I"$LDAC_SRC" -c "$LDAC_SRC/ldacBT.c" -o deps/ldacBT.o
+          ar rcs deps/libldacBT.a deps/ldaclib.o deps/ldacBT.o
+
+      - name: Clone BTstack & Disable Default hci_dump.pklg Logging
+        run: |
+          if [ ! -d deps/btstack ]; then
+            git clone --depth 1 https://github.com/bluekitchen/btstack.git deps/btstack
+          fi
+          python3 - << 'PYEOF'
+          p = "deps/btstack/port/windows-winusb/main.c"
+          with open(p, "r", encoding="utf-8") as f:
+              src = f.read()
+          old = "hci_dump_posix_fs_open("
+          if old in src and "cutlat_want_log" not in src:
+              lines = src.splitlines(True)
+              out = []
+              for line in lines:
+                  if "hci_dump_posix_fs_open(" in line:
+                      out.append('    { int cutlat_want_log = 0; for (int ci = 1; ci < argc; ++ci) { if (strcmp(argv[ci], "--log") == 0) cutlat_want_log = 1; } if (cutlat_want_log) { ' + line.strip() + ' hci_dump_init(hci_dump_posix_fs_get_instance()); } }\n')
+                  elif "hci_dump_init(hci_dump_posix_fs_get_instance())" in line:
+                      continue
+                  else:
+                      out.append(line)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.writelines(out)
+              print("Patched windows-winusb/main.c to make hci_dump.pklg opt-in via --log")
+          PYEOF
+
+      - name: Build aptxhd_sink.exe (LDAC + aptX HD + AX211 FW Loader + Cutlat Pipe)
+        run: |
+          LDAC_INC=$(dirname "$(find deps/libldac -name ldacBT.h | head -n 1)")
+          gcc -O3 -Ibt_sink -c bt_sink/wasapi_out.c -o deps/wasapi_out.o
+          gcc -O3 -Ibt_sink -c bt_sink/intel_fw_loader.c -o deps/intel_fw_loader.o
+          cp bt_sink/aptxhd_sink.c deps/btstack/example/a2dp_sink_demo.c
+          cd deps/btstack/port/windows-winusb
+          rm -f a2dp_sink_demo.exe a2dp_sink_demo.o
+          printf '\nCFLAGS += -I../../../libfreeaptx -I../../../../%s -I../../../../bt_sink\n' "$LDAC_INC" >> Makefile
+          printf 'LDFLAGS += ../../../wasapi_out.o ../../../intel_fw_loader.o ../../../libldacBT.a -L../../../libfreeaptx -lfreeaptx -lwinusb -lsetupapi -lole32 -luuid\n' >> Makefile
+          make a2dp_sink_demo
+          cp a2dp_sink_demo.exe ../../../../dist/aptxhd_sink.exe
+
+      - name: Bundle MinGW64 runtime DLLs & Intel AX211 Firmware
+        run: |
+          ldd dist/aptxhd_sink.exe | awk '/\/mingw64\/bin\// {print $3}' | xargs -r -I{} cp -u "{}" dist/
+          curl -fsSL "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/ibt-0040-0041.sfi" -o dist/ibt-0040-0041.sfi || echo "Warning: Could not download ibt-0040-0041.sfi"
+          curl -fsSL "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/ibt-0040-0041.ddc" -o dist/ibt-0040-0041.ddc || echo "Warning: Could not download ibt-0040-0041.ddc"
+          ls -la dist/
+
+      - name: Upload BT Sink staging artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bt-sink-staging
+          path: dist/
+
+  build-windows:
+    name: Build Windows Cutlat Bundle (MSVC x64 + BT Sink)
+    runs-on: windows-latest
+    needs: build-bt-sink
 
     steps:
       - name: Checkout repository
@@ -27,21 +136,33 @@ jobs:
         shell: cmd
         run: >
           cl /O2 /EHsc /std:c++17 /MT /DUNICODE /D_UNICODE
-          linein_passthrough.cpp udp_receiver.cpp
+          linein_passthrough.cpp udp_receiver.cpp bt_receiver.cpp
           resource.res
           /Fe:linein_passthrough.exe
           /link /SUBSYSTEM:WINDOWS
           user32.lib gdi32.lib comctl32.lib comdlg32.lib
           ole32.lib avrt.lib shell32.lib advapi32.lib ws2_32.lib
 
-      - name: Upload EXE artifact
+      - name: Download BT Sink helper & firmware into dist/
+        uses: actions/download-artifact@v4
+        with:
+          name: bt-sink-staging
+          path: dist
+
+      - name: Assemble final Cutlat bundle
+        shell: cmd
+        run: |
+          copy /Y linein_passthrough.exe dist\linein_passthrough.exe
+          dir dist
+
+      - name: Upload Cutlat Win64 bundle
         uses: actions/upload-artifact@v4
         with:
           name: linein_passthrough-win64
-          path: linein_passthrough.exe
+          path: dist/
 
   build-android:
-    name: Build Android Sender APK
+    name: Build Android Sender APK (Signed Release)
     runs-on: ubuntu-latest
 
     steps:
