@@ -17,6 +17,7 @@
 #include <ksmedia.h>
 
 #include "udp_receiver.h"
+#include "bt_receiver.h"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +80,7 @@ static constexpr UINT_PTR IDT_TELEMETRY  = 1;
 enum CtrlId {
     IDC_RAD_SRC_LINEIN = 1001,
     IDC_RAD_SRC_WIFI,
+    IDC_RAD_SRC_BT,
     IDC_CB_INPUT,
     IDC_CB_OUTPUT,
     IDC_BTN_REFRESH,
@@ -224,7 +226,8 @@ std::wstring XmlEscape(const std::wstring& s) {
 
 enum class InputSource {
     LineIn = 0,
-    WifiUdp = 1
+    WifiUdp = 1,
+    BluetoothA2dp = 2
 };
 
 struct AppConfig {
@@ -237,6 +240,10 @@ struct AppConfig {
     int udpPort             = 9090;
     double wifiBufferMs     = 30.0;
     double wifiTrimDb       = -14.0;
+
+    double btBufferMs       = 25.0;
+    double btTrimDb         = 0.0;
+    bool btAutoConnect      = true;
 
     bool dspEnabled         = true;
     double crossoverHz      = 80.0;
@@ -275,8 +282,13 @@ void LoadConfigIni(AppConfig& cfg) {
     if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
     std::wstring srcStr = ToLower(TrimW(ReadIniStr(L"Audio", L"InputSource", L"LineIn", ini)));
-    cfg.inputSource   = (srcStr == L"wifiudp" || srcStr == L"wifi" || srcStr == L"1")
-                        ? InputSource::WifiUdp : InputSource::LineIn;
+    if (srcStr == L"wifiudp" || srcStr == L"wifi" || srcStr == L"1") {
+        cfg.inputSource = InputSource::WifiUdp;
+    } else if (srcStr == L"bluetootha2dp" || srcStr == L"bt" || srcStr == L"bluetooth" || srcStr == L"2") {
+        cfg.inputSource = InputSource::BluetoothA2dp;
+    } else {
+        cfg.inputSource = InputSource::LineIn;
+    }
     cfg.inDevice      = ReadIniStr(L"Audio", L"InputDevice", cfg.inDevice, ini);
     cfg.outDevice     = ReadIniStr(L"Audio", L"OutputDevice", cfg.outDevice, ini);
     cfg.exclusiveIn   = ReadIniBool(L"Audio", L"ExclusiveIn", cfg.exclusiveIn, ini);
@@ -285,6 +297,10 @@ void LoadConfigIni(AppConfig& cfg) {
     cfg.udpPort       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"WiFi", L"UdpPort", cfg.udpPort, ini.c_str())), 1024, 65535);
     cfg.wifiBufferMs  = std::clamp(ReadIniDouble(L"WiFi", L"JitterBufferMs", cfg.wifiBufferMs, ini), 15.0, 80.0);
     cfg.wifiTrimDb    = std::clamp(ReadIniDouble(L"WiFi", L"WifiTrimDb", cfg.wifiTrimDb, ini), -60.0, 12.0);
+
+    cfg.btBufferMs    = std::clamp(ReadIniDouble(L"Bluetooth", L"BufferMs", cfg.btBufferMs, ini), 10.0, 100.0);
+    cfg.btTrimDb      = std::clamp(ReadIniDouble(L"Bluetooth", L"BtTrimDb", cfg.btTrimDb, ini), -60.0, 12.0);
+    cfg.btAutoConnect = ReadIniBool(L"Bluetooth", L"AutoConnect", cfg.btAutoConnect, ini);
 
     cfg.dspEnabled    = ReadIniBool(L"DSP", L"Enabled", cfg.dspEnabled, ini);
     cfg.crossoverHz   = ReadIniDouble(L"DSP", L"CrossoverHz", cfg.crossoverHz, ini);
@@ -305,7 +321,9 @@ void LoadConfigIni(AppConfig& cfg) {
 
 void SaveConfigIni(const AppConfig& cfg) {
     std::wstring ini = GetIniPath();
-    WritePrivateProfileStringW(L"Audio", L"InputSource",  cfg.inputSource == InputSource::WifiUdp ? L"WifiUdp" : L"LineIn", ini.c_str());
+    const wchar_t* srcName = (cfg.inputSource == InputSource::WifiUdp) ? L"WifiUdp" :
+                             (cfg.inputSource == InputSource::BluetoothA2dp) ? L"BluetoothA2dp" : L"LineIn";
+    WritePrivateProfileStringW(L"Audio", L"InputSource",  srcName, ini.c_str());
     WritePrivateProfileStringW(L"Audio", L"InputDevice",  cfg.inDevice.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Audio", L"OutputDevice", cfg.outDevice.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Audio", L"ExclusiveIn",  cfg.exclusiveIn ? L"1" : L"0", ini.c_str());
@@ -314,6 +332,10 @@ void SaveConfigIni(const AppConfig& cfg) {
     WritePrivateProfileStringW(L"WiFi",  L"UdpPort",        std::to_wstring(cfg.udpPort).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"WiFi",  L"JitterBufferMs", FormatDouble(cfg.wifiBufferMs, 1).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"WiFi",  L"WifiTrimDb",     FormatDouble(cfg.wifiTrimDb, 1).c_str(), ini.c_str());
+
+    WritePrivateProfileStringW(L"Bluetooth", L"BufferMs",    FormatDouble(cfg.btBufferMs, 1).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Bluetooth", L"BtTrimDb",    FormatDouble(cfg.btTrimDb, 1).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Bluetooth", L"AutoConnect", cfg.btAutoConnect ? L"1" : L"0", ini.c_str());
 
     WritePrivateProfileStringW(L"DSP", L"Enabled",      cfg.dspEnabled ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"DSP", L"CrossoverHz",  FormatDouble(cfg.crossoverHz, 2).c_str(), ini.c_str());
@@ -1192,9 +1214,13 @@ public:
             m_cfg.subEqFile    = cfg.subEqFile;
             m_cfg.wifiBufferMs = cfg.wifiBufferMs;
             m_cfg.wifiTrimDb   = cfg.wifiTrimDb;
+            m_cfg.btBufferMs   = cfg.btBufferMs;
+            m_cfg.btTrimDb     = cfg.btTrimDb;
         }
         m_udpReceiver.SetTargetBufferMs(cfg.wifiBufferMs);
         m_udpReceiver.SetTrimDb(cfg.wifiTrimDb);
+        m_btReceiver.SetTargetBufferMs(cfg.btBufferMs);
+        m_btReceiver.SetTrimDb(cfg.btTrimDb);
         m_dspDirty.store(true, std::memory_order_release);
     }
 
@@ -1203,36 +1229,60 @@ public:
             std::lock_guard<std::mutex> lk(m_cfgMutex);
             m_cfg.wifiBufferMs = cfg.wifiBufferMs;
             m_cfg.wifiTrimDb   = cfg.wifiTrimDb;
+            m_cfg.btBufferMs   = cfg.btBufferMs;
+            m_cfg.btTrimDb     = cfg.btTrimDb;
         }
         m_udpReceiver.SetTargetBufferMs(cfg.wifiBufferMs);
         m_udpReceiver.SetTrimDb(cfg.wifiTrimDb);
-        if (m_isWifiSession.load(std::memory_order_acquire)) {
+        m_btReceiver.SetTargetBufferMs(cfg.btBufferMs);
+        m_btReceiver.SetTrimDb(cfg.btTrimDb);
+
+        InputSource src = GetActiveSource();
+        if (src == InputSource::WifiUdp) {
             std::wostringstream oss;
             oss << L"[Wi-Fi UDP] Live updated | Target Buffer: " << std::fixed << std::setprecision(1)
                 << cfg.wifiBufferMs << L" ms | Trim: " << cfg.wifiTrimDb << L" dB";
             LogMsg(oss.str());
+        } else if (src == InputSource::BluetoothA2dp) {
+            std::wostringstream oss;
+            oss << L"[BT A2DP] Live updated | Target Buffer: " << std::fixed << std::setprecision(1)
+                << cfg.btBufferMs << L" ms | Trim: " << cfg.btTrimDb << L" dB";
+            LogMsg(oss.str());
         }
     }
 
-    bool IsWifiSession() const { return m_isWifiSession.load(std::memory_order_acquire); }
+    InputSource GetActiveSource() const {
+        return static_cast<InputSource>(m_activeSource.load(std::memory_order_acquire));
+    }
+
+    bool IsWifiSession() const { return GetActiveSource() == InputSource::WifiUdp; }
+    bool IsBtSession() const   { return GetActiveSource() == InputSource::BluetoothA2dp; }
 
     UdpTelemetry GetUdpTelemetry() const {
-        if (!m_running.load(std::memory_order_acquire) || !m_isWifiSession.load(std::memory_order_acquire)) {
+        if (!m_running.load(std::memory_order_acquire) || !IsWifiSession()) {
             return UdpTelemetry{};
         }
         return m_udpReceiver.GetTelemetry();
+    }
+
+    BtTelemetry GetBtTelemetry() const {
+        if (!m_running.load(std::memory_order_acquire) || !IsBtSession()) {
+            return BtTelemetry{};
+        }
+        return m_btReceiver.GetTelemetry();
     }
 
 private:
     std::atomic<bool> m_running{ false };
     std::atomic<bool> m_stopRequested{ false };
     std::atomic<bool> m_dspDirty{ false };
-    std::atomic<bool> m_isWifiSession{ false };
+    std::atomic<int>  m_activeSource{ static_cast<int>(InputSource::LineIn) };
     HANDLE m_stopEvent = nullptr;
     std::thread m_worker;
     std::mutex m_cfgMutex;
     AppConfig m_cfg;
     UdpReceiver m_udpReceiver;
+    BtReceiver  m_btReceiver;
 
     void NotifyState(bool running) {
         if (!g_cliMode && g_hwndMain && IsWindow(g_hwndMain)) {
@@ -1310,12 +1360,14 @@ private:
 
     int RunSession(IMMDeviceEnumerator* enumerator, const AppConfig& cfg) {
         const bool useWifi = (cfg.inputSource == InputSource::WifiUdp);
-        m_isWifiSession.store(useWifi, std::memory_order_release);
+        const bool useBt   = (cfg.inputSource == InputSource::BluetoothA2dp);
+        const bool useWasapiCap = (!useWifi && !useBt);
+        m_activeSource.store(static_cast<int>(cfg.inputSource), std::memory_order_release);
 
         ComPtr<IMMDevice> capDev, renDev;
         std::wstring capName, renName;
 
-        if (!useWifi) {
+        if (useWasapiCap) {
             if (FAILED(FindDevice(enumerator, eCapture, cfg.inDevice, capDev.Put(), capName))) {
                 LogMsg(L"Capture device not found: " + cfg.inDevice);
                 return 1;
@@ -1328,12 +1380,14 @@ private:
 
         if (useWifi) {
             LogMsg(L"Input  : Wi-Fi Audio (UDP :" + std::to_wstring(cfg.udpPort) + L")");
+        } else if (useBt) {
+            LogMsg(L"Input  : Bluetooth A2DP (WinUSB LDAC / aptX HD)");
         } else {
             LogMsg(L"Capture: " + capName);
         }
         LogMsg(L"Render : " + renName);
 
-        HANDLE hCapEvent = useWifi ? nullptr : CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE hCapEvent = useWasapiCap ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
         HANDLE hRenEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
         ComPtr<IAudioClient3> renClientShared;
@@ -1356,13 +1410,14 @@ private:
 
         auto cleanup = [&]() {
             if (useWifi) m_udpReceiver.Stop();
+            if (useBt)   m_btReceiver.Stop();
             if (capBase) capBase->Stop();
             if (renBase) renBase->Stop();
             if (capFmtShared) CoTaskMemFree(capFmtShared);
             if (renMixFmt) CoTaskMemFree(renMixFmt);
             if (hCapEvent) CloseHandle(hCapEvent);
             if (hRenEvent) CloseHandle(hRenEvent);
-            m_isWifiSession.store(false, std::memory_order_release);
+            m_activeSource.store(static_cast<int>(InputSource::LineIn), std::memory_order_release);
         };
 
         // Probe render device mix format first to discover active Windows sample rate & channel layout
@@ -1423,6 +1478,12 @@ private:
                 cleanup();
                 return 6;
             }
+        } else if (useBt) {
+            if (!m_btReceiver.Start(GetExeDir(), static_cast<double>(sampleRate),
+                                    cfg.btBufferMs, cfg.btTrimDb, cfg.btAutoConnect, LogMsg)) {
+                cleanup();
+                return 7;
+            }
         } else {
             bool capReady = false;
             if (cfg.exclusiveIn) {
@@ -1473,7 +1534,7 @@ private:
         StereoRingBuffer ring;
         size_t maxBacklogFrames = 0;
         size_t targetBacklogFrames = 0;
-        if (!useWifi) {
+        if (useWasapiCap) {
             const UINT32 maxPeriod = std::max(capPeriod, renPeriod);
             ring.Init(std::max<size_t>(sampleRate / 4, maxPeriod * 16));
             // Pre-seed small cushion to avoid an initial underrun on first render tick
@@ -1493,17 +1554,17 @@ private:
         DWORD taskIndex = 0;
         HANDLE hMmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
 
-        if ((!useWifi && FAILED(capBase->Start())) || FAILED(renBase->Start())) {
+        if ((useWasapiCap && FAILED(capBase->Start())) || FAILED(renBase->Start())) {
             LogMsg(L"Failed to start WASAPI streams.");
             if (hMmcss) AvRevertMmThreadCharacteristics(hMmcss);
             cleanup();
             return 5;
         }
 
-        LogMsg(useWifi ? L"Wi-Fi UDP bridge running." : L"Passthrough running.");
+        LogMsg(useWifi ? L"Wi-Fi UDP bridge running." : (useBt ? L"Bluetooth A2DP bridge running." : L"Passthrough running."));
 
         HANDLE waits[3] = { m_stopEvent, hRenEvent, hCapEvent };
-        DWORD waitCount = useWifi ? 2 : 3;
+        DWORD waitCount = useWasapiCap ? 3 : 2;
         HRESULT streamHr = S_OK;
 
         while (!m_stopRequested) {
@@ -1523,7 +1584,7 @@ private:
 
             bool renEvt = (w == WAIT_OBJECT_0 + 1) || (WaitForSingleObject(hRenEvent, 0) == WAIT_OBJECT_0);
 
-            if (!useWifi) {
+            if (useWasapiCap) {
                 bool capEvt = (w == WAIT_OBJECT_0 + 2) || (WaitForSingleObject(hCapEvent, 0) == WAIT_OBJECT_0);
                 // 1. Drain capture packets
                 if (capEvt || !renIsExclusive) {
@@ -1579,6 +1640,8 @@ private:
                     double inL = 0.0, inR = 0.0;
                     if (useWifi) {
                         m_udpReceiver.PullFrame(inL, inR);
+                    } else if (useBt) {
+                        m_btReceiver.PullFrame(inL, inR);
                     } else {
                         float inLf = 0.0f, inRf = 0.0f;
                         ring.Pop(inLf, inRf);
@@ -1613,7 +1676,7 @@ private:
             LogMsg(oss.str());
             return 10;
         }
-        LogMsg(useWifi ? L"Wi-Fi UDP bridge stopped." : L"Passthrough stopped.");
+        LogMsg(useWifi ? L"Wi-Fi UDP bridge stopped." : (useBt ? L"Bluetooth A2DP bridge stopped." : L"Passthrough stopped."));
         return 0;
     }
 };
@@ -1859,16 +1922,31 @@ struct GuiApp {
         return s;
     }
 
+    InputSource GetSelectedSource() const {
+        if (IsChecked(IDC_RAD_SRC_WIFI)) return InputSource::WifiUdp;
+        if (IsChecked(IDC_RAD_SRC_BT))   return InputSource::BluetoothA2dp;
+        return InputSource::LineIn;
+    }
+
+    void SyncWirelessFieldsToUi(InputSource src) {
+        SetWindowTextW(Ctrl(IDC_ED_UDP_PORT), std::to_wstring(cfg.udpPort).c_str());
+        if (src == InputSource::BluetoothA2dp) {
+            SetWindowTextW(Ctrl(IDC_ED_WIFI_BUF),  FormatDouble(cfg.btBufferMs, 1).c_str());
+            SetWindowTextW(Ctrl(IDC_ED_WIFI_TRIM), FormatDouble(cfg.btTrimDb, 1).c_str());
+        } else {
+            SetWindowTextW(Ctrl(IDC_ED_WIFI_BUF),  FormatDouble(cfg.wifiBufferMs, 1).c_str());
+            SetWindowTextW(Ctrl(IDC_ED_WIFI_TRIM), FormatDouble(cfg.wifiTrimDb, 1).c_str());
+        }
+    }
+
     void SyncConfigToUi() {
-        bool isWifi = (cfg.inputSource == InputSource::WifiUdp);
-        SetChecked(IDC_RAD_SRC_LINEIN, !isWifi);
-        SetChecked(IDC_RAD_SRC_WIFI,   isWifi);
+        SetChecked(IDC_RAD_SRC_LINEIN, cfg.inputSource == InputSource::LineIn);
+        SetChecked(IDC_RAD_SRC_WIFI,   cfg.inputSource == InputSource::WifiUdp);
+        SetChecked(IDC_RAD_SRC_BT,     cfg.inputSource == InputSource::BluetoothA2dp);
         SetChecked(IDC_CHK_EXCL_IN,  cfg.exclusiveIn);
         SetChecked(IDC_CHK_EXCL_OUT, cfg.exclusiveOut);
 
-        SetWindowTextW(Ctrl(IDC_ED_UDP_PORT),  std::to_wstring(cfg.udpPort).c_str());
-        SetWindowTextW(Ctrl(IDC_ED_WIFI_BUF),  FormatDouble(cfg.wifiBufferMs, 1).c_str());
-        SetWindowTextW(Ctrl(IDC_ED_WIFI_TRIM), FormatDouble(cfg.wifiTrimDb, 1).c_str());
+        SyncWirelessFieldsToUi(cfg.inputSource);
 
         SetChecked(IDC_CHK_DSP_EN,   cfg.dspEnabled);
         SetWindowTextW(Ctrl(IDC_ED_XO_HZ),       FormatDouble(cfg.crossoverHz, 1).c_str());
@@ -1888,7 +1966,7 @@ struct GuiApp {
     }
 
     void SyncUiToConfig() {
-        cfg.inputSource = IsChecked(IDC_RAD_SRC_WIFI) ? InputSource::WifiUdp : InputSource::LineIn;
+        cfg.inputSource = GetSelectedSource();
         std::wstring inDev  = GetComboText(IDC_CB_INPUT);
         std::wstring outDev = GetComboText(IDC_CB_OUTPUT);
         if (!inDev.empty())  cfg.inDevice  = inDev;
@@ -1897,9 +1975,14 @@ struct GuiApp {
         cfg.exclusiveIn  = IsChecked(IDC_CHK_EXCL_IN);
         cfg.exclusiveOut = IsChecked(IDC_CHK_EXCL_OUT);
 
-        cfg.udpPort      = std::clamp(static_cast<int>(std::llround(ParseDoubleSafe(GetEditText(IDC_ED_UDP_PORT), 9090.0))), 1024, 65535);
-        cfg.wifiBufferMs = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_BUF), 30.0), 15.0, 80.0);
-        cfg.wifiTrimDb   = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_TRIM), -14.0), -60.0, 12.0);
+        cfg.udpPort = std::clamp(static_cast<int>(std::llround(ParseDoubleSafe(GetEditText(IDC_ED_UDP_PORT), 9090.0))), 1024, 65535);
+        if (cfg.inputSource == InputSource::BluetoothA2dp) {
+            cfg.btBufferMs = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_BUF), 25.0), 10.0, 100.0);
+            cfg.btTrimDb   = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_TRIM), 0.0), -60.0, 12.0);
+        } else if (cfg.inputSource == InputSource::WifiUdp) {
+            cfg.wifiBufferMs = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_BUF), 30.0), 15.0, 80.0);
+            cfg.wifiTrimDb   = std::clamp(ParseDoubleSafe(GetEditText(IDC_ED_WIFI_TRIM), -14.0), -60.0, 12.0);
+        }
 
         cfg.dspEnabled   = IsChecked(IDC_CHK_DSP_EN);
         cfg.crossoverHz  = ParseDoubleSafe(GetEditText(IDC_ED_XO_HZ), 80.0);
@@ -1917,19 +2000,24 @@ struct GuiApp {
 
     void UpdateSourceControlStates() {
         bool running = engine.IsRunning();
-        bool isWifi  = IsChecked(IDC_RAD_SRC_WIFI);
+        InputSource src = GetSelectedSource();
+        bool isLineIn = (src == InputSource::LineIn);
+        bool isWifi   = (src == InputSource::WifiUdp);
+        bool isWireless = (isWifi || src == InputSource::BluetoothA2dp);
+
         EnableWindow(Ctrl(IDC_RAD_SRC_LINEIN), !running);
         EnableWindow(Ctrl(IDC_RAD_SRC_WIFI),   !running);
-        EnableWindow(Ctrl(IDC_CB_INPUT),       !running && !isWifi);
-        EnableWindow(Ctrl(IDC_CHK_EXCL_IN),    !running && !isWifi);
+        EnableWindow(Ctrl(IDC_RAD_SRC_BT),     !running);
+        EnableWindow(Ctrl(IDC_CB_INPUT),       !running && isLineIn);
+        EnableWindow(Ctrl(IDC_CHK_EXCL_IN),    !running && isLineIn);
         EnableWindow(Ctrl(IDC_CB_OUTPUT),      !running);
         EnableWindow(Ctrl(IDC_BTN_REFRESH),    !running);
         EnableWindow(Ctrl(IDC_CHK_EXCL_OUT),   !running);
 
         EnableWindow(Ctrl(IDC_ED_UDP_PORT),    !running && isWifi);
-        EnableWindow(Ctrl(IDC_ED_WIFI_BUF),    isWifi);
-        EnableWindow(Ctrl(IDC_ED_WIFI_TRIM),   isWifi);
-        EnableWindow(Ctrl(IDC_BTN_APPLY_WIFI), running && isWifi);
+        EnableWindow(Ctrl(IDC_ED_WIFI_BUF),    isWireless);
+        EnableWindow(Ctrl(IDC_ED_WIFI_TRIM),   isWireless);
+        EnableWindow(Ctrl(IDC_BTN_APPLY_WIFI), running && isWireless);
     }
 
     void UpdateDspControlStates() {
@@ -1964,10 +2052,42 @@ struct GuiApp {
         HWND st = Ctrl(IDC_ST_WIFI_TELEM);
         if (!st) return;
 
-        if (!engine.IsRunning() || !engine.IsWifiSession()) {
-            SetWindowTextW(st, IsChecked(IDC_RAD_SRC_WIFI)
-                ? L"State: Stopped | Gap (avg/p99/max): - ms | Buf: - ms | Drift: - | Lost:0 Late:0 Und:0 Ovr:0"
-                : L"Wi-Fi UDP Telemetry: Inactive (WASAPI Line-In mode selected)");
+        InputSource uiSrc = GetSelectedSource();
+        if (!engine.IsRunning()) {
+            if (uiSrc == InputSource::WifiUdp) {
+                SetWindowTextW(st, L"Wi-Fi: Stopped | Gap: - ms | Buf: - ms | Drift: - | L:0 Lt:0 U:0 O:0");
+            } else if (uiSrc == InputSource::BluetoothA2dp) {
+                SetWindowTextW(st, L"BT A2DP: Stopped | Codec: - | Buf: - ms | Drift: - | U:0 O:0");
+            } else {
+                SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In mode selected)");
+            }
+            return;
+        }
+
+        if (engine.IsBtSession()) {
+            BtTelemetry t = engine.GetBtTelemetry();
+            const wchar_t* stateStr = L"Stopped";
+            switch (t.state) {
+                case BtTelemetry::State::Starting:  stateStr = L"Starting";  break;
+                case BtTelemetry::State::Ready:     stateStr = L"Ready";     break;
+                case BtTelemetry::State::Connected: stateStr = L"Connected"; break;
+                case BtTelemetry::State::Buffering: stateStr = L"Buffering"; break;
+                case BtTelemetry::State::Streaming: stateStr = L"Streaming"; break;
+                case BtTelemetry::State::Paused:    stateStr = L"Paused";    break;
+                default:                            stateStr = L"Stopped";   break;
+            }
+            std::wostringstream oss;
+            oss << L"BT: " << stateStr
+                << L" | " << (t.codecInfo.empty() ? L"No stream" : t.codecInfo)
+                << L" | Buf: " << std::fixed << std::setprecision(1) << t.bufferCurMs << L"/" << t.bufferTargetMs << L" ms"
+                << L" | Drift: " << std::showpos << std::setprecision(0) << t.driftPpm << std::noshowpos << L" ppm"
+                << L" | U:" << t.underruns << L" O:" << t.overruns;
+            SetWindowTextW(st, oss.str().c_str());
+            return;
+        }
+
+        if (!engine.IsWifiSession()) {
+            SetWindowTextW(st, L"Wireless Telemetry: Inactive (WASAPI Line-In mode running)");
             return;
         }
 
@@ -2092,8 +2212,9 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"Audio Source & Devices", BS_GROUPBOX, 12, 10, 636, 134);
 
         CreateCtrl(L"STATIC", L"Input Source:", 0, 24, 32, 96, 20);
-        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 124, 30, 140, 20, IDC_RAD_SRC_LINEIN);
-        CreateCtrl(L"BUTTON", L"Wi-Fi Audio (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 274, 30, 150, 20, IDC_RAD_SRC_WIFI);
+        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 124, 30, 124, 20, IDC_RAD_SRC_LINEIN);
+        CreateCtrl(L"BUTTON", L"Wi-Fi Audio (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 254, 30, 134, 20, IDC_RAD_SRC_WIFI);
+        CreateCtrl(L"BUTTON", L"Bluetooth A2DP (LDAC/aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 394, 30, 224, 20, IDC_RAD_SRC_BT);
 
         CreateCtrl(L"STATIC", L"Input (Capture):", 0, 24, 60, 96, 20);
         CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 124, 56, 408, 220, IDC_CB_INPUT);
@@ -2105,8 +2226,8 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"Exclusive Capture (Input ~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 124, 114, 210, 20, IDC_CHK_EXCL_IN);
         CreateCtrl(L"BUTTON", L"Exclusive Output (bypasses EAPO-XT)", BS_AUTOCHECKBOX | WS_TABSTOP, 344, 114, 260, 20, IDC_CHK_EXCL_OUT);
 
-        // --- Group 1B: Wi-Fi Audio (UDP) Settings & Telemetry (y: 152..230) ---
-        CreateCtrl(L"BUTTON", L"Wi-Fi Audio (UDP) Bridge", BS_GROUPBOX, 12, 152, 636, 78);
+        // --- Group 1B: Wireless Audio Bridge Settings & Telemetry (y: 152..230) ---
+        CreateCtrl(L"BUTTON", L"Wireless Bridge (Wi-Fi UDP / Bluetooth A2DP)", BS_GROUPBOX, 12, 152, 636, 78);
 
         CreateCtrl(L"STATIC", L"UDP Port:", 0, 24, 176, 58, 20);
         CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 173, 56, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE);
@@ -2114,10 +2235,10 @@ struct GuiApp {
         CreateCtrl(L"STATIC", L"Jitter Buffer (ms):", 0, 154, 176, 102, 20);
         CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 258, 173, 54, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"STATIC", L"Wi-Fi Trim (dB):", 0, 326, 176, 92, 20);
+        CreateCtrl(L"STATIC", L"Input Trim (dB):", 0, 326, 176, 92, 20);
         CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 420, 173, 56, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE);
 
-        CreateCtrl(L"BUTTON", L"Apply Wi-Fi Live", BS_PUSHBUTTON | WS_TABSTOP, 492, 172, 124, 24, IDC_BTN_APPLY_WIFI);
+        CreateCtrl(L"BUTTON", L"Apply Live", BS_PUSHBUTTON | WS_TABSTOP, 492, 172, 124, 24, IDC_BTN_APPLY_WIFI);
 
         CreateCtrl(L"STATIC", L"State: Stopped", SS_NOPREFIX, 24, 204, 612, 18, IDC_ST_WIFI_TELEM, 0, true);
 
@@ -2231,6 +2352,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             switch (id) {
                 case IDC_RAD_SRC_LINEIN:
                 case IDC_RAD_SRC_WIFI:
+                case IDC_RAD_SRC_BT:
+                    g_app->SyncWirelessFieldsToUi(g_app->GetSelectedSource());
                     g_app->UpdateSourceControlStates();
                     g_app->UpdateTelemetryUi();
                     break;
@@ -2390,13 +2513,18 @@ void PrintCliUsage() {
                << L"  linein_passthrough.exe --tray                 (Start minimized to tray & auto-start)\n"
                << L"  linein_passthrough.exe --list                 (List active audio devices)\n"
                << L"  linein_passthrough.exe --in \"Line\" --out \"Speakers\" [options]\n"
-               << L"  linein_passthrough.exe --wifi --out \"Speakers\" [options]\n\n"
+               << L"  linein_passthrough.exe --wifi --out \"Speakers\" [options]\n"
+               << L"  linein_passthrough.exe --bt --out \"Speakers\" [options]\n\n"
                << L"CLI Options:\n"
                << L"  --wifi                  Use Wi-Fi Audio (UDP) input instead of WASAPI Line-In\n"
+               << L"  --bt                    Use Bluetooth A2DP (WinUSB LDAC/aptX HD) input\n"
                << L"  --linein                Use WASAPI Line-In capture input\n"
                << L"  --udp-port <port>       Wi-Fi UDP listen port (default: 9090)\n"
                << L"  --wifi-buf <ms>         Wi-Fi jitter buffer target in ms (15..80, default: 30.0)\n"
                << L"  --wifi-trim <dB>        Wi-Fi input trim in dB before DSP (default: -14.0)\n"
+               << L"  --bt-buf <ms>           Bluetooth A2DP jitter buffer in ms (10..100, default: 25.0)\n"
+               << L"  --bt-trim <dB>          Bluetooth A2DP input trim in dB before DSP (default: 0.0)\n"
+               << L"  --bt-no-autoconnect     Disable automatic Bluetooth reconnect on startup\n"
                << L"  --shared-in             Use Shared Mode capture instead of Exclusive Mode\n"
                << L"  --excl-out              Use WASAPI Exclusive Mode on output (bypasses EAPO-XT)\n"
                << L"  --dsp / --no-dsp        Enable or disable built-in 2.1 DSP\n"
@@ -2433,6 +2561,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     bool hasInFlag  = false;
     bool hasOutFlag = false;
     bool hasWifiFlag = false;
+    bool hasBtFlag   = false;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
@@ -2449,6 +2578,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         } else if (arg == L"--wifi") {
             cfg.inputSource = InputSource::WifiUdp;
             hasWifiFlag = true;
+        } else if (arg == L"--bt") {
+            cfg.inputSource = InputSource::BluetoothA2dp;
+            hasBtFlag = true;
         } else if (arg == L"--linein") {
             cfg.inputSource = InputSource::LineIn;
         } else if (arg == L"--udp-port" && i + 1 < argc) {
@@ -2457,6 +2589,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             cfg.wifiBufferMs = std::clamp(ParseDoubleSafe(argv[++i], 30.0), 15.0, 80.0);
         } else if (arg == L"--wifi-trim" && i + 1 < argc) {
             cfg.wifiTrimDb = std::clamp(ParseDoubleSafe(argv[++i], -14.0), -60.0, 12.0);
+        } else if (arg == L"--bt-buf" && i + 1 < argc) {
+            cfg.btBufferMs = std::clamp(ParseDoubleSafe(argv[++i], 25.0), 10.0, 100.0);
+        } else if (arg == L"--bt-trim" && i + 1 < argc) {
+            cfg.btTrimDb = std::clamp(ParseDoubleSafe(argv[++i], 0.0), -60.0, 12.0);
+        } else if (arg == L"--bt-no-autoconnect") {
+            cfg.btAutoConnect = false;
         } else if (arg == L"--shared-in") {
             cfg.exclusiveIn = false;
         } else if (arg == L"--excl-in") {
@@ -2527,8 +2665,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         return 0;
     }
 
-    // 2. CLI Headless Mode when --in / --out / --wifi are specified without --gui / --tray
-    if ((hasInFlag || hasOutFlag || hasWifiFlag) && !forceGui && !startTray) {
+    // 2. CLI Headless Mode when --in / --out / --wifi / --bt are specified without --gui / --tray
+    if ((hasInFlag || hasOutFlag || hasWifiFlag || hasBtFlag) && !forceGui && !startTray) {
         g_cliMode = true;
         if (!g_cliHidden) AttachParentConsoleForCli();
 
