@@ -1907,6 +1907,17 @@ struct TelemetryPillData {
     bool underrunAlert     = false;
     bool overrunAlert      = false;
     bool lostAlert         = false;
+
+    bool operator==(const TelemetryPillData& o) const {
+        return state == o.state && codec == o.codec && bufFill == o.bufFill &&
+               drift == o.drift && btVol == o.btVol && gap == o.gap &&
+               lostLate == o.lostLate && underruns == o.underruns &&
+               overruns == o.overruns && rate == o.rate &&
+               stateActive == o.stateActive && codecActive == o.codecActive &&
+               underrunAlert == o.underrunAlert && overrunAlert == o.overrunAlert &&
+               lostAlert == o.lostAlert;
+    }
+    bool operator!=(const TelemetryPillData& o) const { return !(*this == o); }
 };
 
 struct GuiApp {
@@ -1998,10 +2009,11 @@ struct GuiApp {
     }
 
     RECT GetTabRect(int idx) const {
-        const int widths[3] = { 134, 126, 124 };
+        const int widths[3] = { 138, 128, 132 };
         int x = 14;
         for (int i = 0; i < idx; ++i) x += widths[i] + 6;
-        return RECT{ S(x), S(68), S(x + widths[idx]), S(98) };
+        int topY = (idx == activeTab) ? 67 : 70;
+        return RECT{ S(x), S(topY), S(x + widths[idx]), S(98) };
     }
 
     int HitTestTab(int mx, int my) const {
@@ -2177,7 +2189,7 @@ struct GuiApp {
                 break;
             case IDC_BTN_BROWSE_LR:
             case IDC_BTN_BROWSE_SUB:
-                glyph = L"\uE8B7";
+                glyph = nullptr; // Drawn as crisp GDI+ vector folder icon
                 glyphColor = RGB(92, 140, 20);
                 fillCol   = Gdiplus::Color(255, 242, 249, 232);
                 borderCol = Gdiplus::Color(255, 168, 202, 120);
@@ -2224,24 +2236,45 @@ struct GuiApp {
         RECT textRc = rc;
         if (pressed) OffsetRect(&textRc, 0, 1);
 
-        if (glyph && textLabel) {
+        if (id == IDC_BTN_BROWSE_LR || id == IDC_BTN_BROWSE_SUB) {
+            // Crisp GDI+ vector folder icon (immune to font glyph differences)
+            Gdiplus::Color fCol(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
+            Gdiplus::Pen fPen(fCol, 1.4f);
+            Gdiplus::SolidBrush fBr(Gdiplus::Color(48, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor)));
+            float cx = (textRc.left + textRc.right) * 0.5f;
+            float cy = (textRc.top + textRc.bottom) * 0.5f;
+            float fw = static_cast<float>(S(14));
+            float fh = static_cast<float>(S(10));
+            float fx = cx - fw * 0.5f;
+            float fy = cy - fh * 0.5f + 1.0f;
+            Gdiplus::PointF pts[6] = {
+                { fx, fy - 2.0f },
+                { fx + fw * 0.38f, fy - 2.0f },
+                { fx + fw * 0.48f, fy },
+                { fx + fw, fy },
+                { fx + fw, fy + fh },
+                { fx, fy + fh }
+            };
+            g.FillPolygon(&fBr, pts, 6);
+            g.DrawPolygon(&fPen, pts, 6);
+        } else if (glyph && textLabel) {
             // Combined Bluetooth icon + "BT" label (matches mockup!)
             RECT iconRc = textRc;
             iconRc.right = textRc.left + (textRc.right - textRc.left) / 2;
             HGDIOBJ oldF = SelectObject(hdc, hIconFont);
-            DrawTextW(hdc, glyph, -1, &iconRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, glyph, -1, &iconRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, hBoldFont);
             RECT lblRc = textRc;
             lblRc.left = iconRc.right + S(2);
-            DrawTextW(hdc, textLabel, -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, textLabel, -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (glyph) {
             HGDIOBJ oldF = SelectObject(hdc, largeGlyph ? hIconFontLg : hIconFont);
-            DrawTextW(hdc, glyph, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, glyph, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (textLabel) {
             HGDIOBJ oldF = SelectObject(hdc, hFont);
-            DrawTextW(hdc, textLabel, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, textLabel, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
     }
@@ -2253,7 +2286,7 @@ struct GuiApp {
         HGDIOBJ oldF = SelectObject(hdc, hFont);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(34, 42, 50));
-        DrawTextW(hdc, label.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, label.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         int px = x + 94;
         int pw = w - 94;
@@ -2268,7 +2301,7 @@ struct GuiApp {
         RECT valRc{ S(px + 6), S(y), S(px + pw - 6), S(y + h) };
         SetTextColor(hdc, valTextCol);
         SelectObject(hdc, hBoldFont);
-        DrawTextW(hdc, value.c_str(), -1, &valRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, value.c_str(), -1, &valRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, oldF);
     }
 
@@ -2292,16 +2325,22 @@ struct GuiApp {
             HGDIOBJ oldF = SelectObject(hdc, hBoldFont);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(24, 32, 40));
-            DrawTextW(hdc, title, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, title, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
     }
 
-    void PaintWindow(HDC hdc) const {
+    void PaintWindow(HDC screenHdc, const RECT& dirtyRc) const {
         RECT client{};
         GetClientRect(hwnd, &client);
         int cw = client.right - client.left;
         int ch = client.bottom - client.top;
+        if (cw <= 0 || ch <= 0) return;
+
+        // Off-screen double buffer eliminates all 1 Hz telemetry & tab-switch flicker
+        HDC hdc = CreateCompatibleDC(screenHdc);
+        HBITMAP hBmp = CreateCompatibleBitmap(screenHdc, cw, ch);
+        HGDIOBJ oldBmp = SelectObject(hdc, hBmp);
 
         Gdiplus::Graphics g(hdc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -2331,12 +2370,12 @@ struct GuiApp {
             HGDIOBJ oldF = SelectObject(hdc, hTitleFont);
             SetTextColor(hdc, RGB(255, 255, 255));
             RECT titleRc{ S(60), S(11), S(420), S(33) };
-            DrawTextW(hdc, L"Cutlat Audio Bridge & 2.1 DSP", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, L"Cutlat Audio Bridge & 2.1 DSP", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             SelectObject(hdc, hSubFont);
             SetTextColor(hdc, RGB(188, 208, 182));
             RECT subRc{ S(60), S(33), S(424), S(50) };
-            DrawTextW(hdc, L"WASAPI Line-In  |  Wi-Fi UDP PCM  |  WinUSB LDAC / aptX HD", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, L"WASAPI Line-In  |  Wi-Fi UDP PCM  |  WinUSB LDAC / aptX HD", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             // Right-side Lime-Green Status Pill Badge
             const wchar_t* badgeTxt = L"STOPPED";
@@ -2361,11 +2400,11 @@ struct GuiApp {
             SelectObject(hdc, hBoldFont);
             SetTextColor(hdc, RGB(255, 255, 255));
             RECT badgeRc{ S(444), S(16), S(546), S(44) };
-            DrawTextW(hdc, badgeTxt, -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, badgeTxt, -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
 
-        // 3. Custom Rounded Tab Strip (y: 60..98)
+        // 3. Custom Rounded Tab Strip (y: 60..98) with clean clipping
         {
             Gdiplus::SolidBrush stripBr(Gdiplus::Color(255, 232, 237, 241));
             g.FillRectangle(&stripBr, 0, S(60), cw, S(38));
@@ -2374,7 +2413,7 @@ struct GuiApp {
             g.DrawLine(&linePen, 0, S(98), cw, S(98));
 
             const wchar_t* tabLabels[3] = { L"Audio & Bridge", L"2.1 DSP & EQ", L"Log & Startup" };
-            const wchar_t* tabIcons[3]  = { L"\uE7F6", L"\uE9D9", L"\uE8A5" };
+            const wchar_t* tabIcons[3]  = { L"\uE7F6", L"\uE9D9", nullptr };
 
             for (int i = 0; i < 3; ++i) {
                 RECT tr = GetTabRect(i);
@@ -2388,34 +2427,51 @@ struct GuiApp {
                     ? Gdiplus::Color(255, 202, 210, 218)
                     : Gdiplus::Color(255, 210, 218, 225);
 
+                // Clip tab cleanly at y=98 so bottom corners never hang below divider
+                g.SetClip(Gdiplus::Rect(tr.left, tr.top, tr.right - tr.left, (isActive ? S(99) : S(98)) - tr.top));
                 FillAndStrokeRoundRect(g,
                     static_cast<Gdiplus::REAL>(tr.left) + 0.5f,
                     static_cast<Gdiplus::REAL>(tr.top) + 0.5f,
                     static_cast<Gdiplus::REAL>(tr.right - tr.left) - 1.0f,
-                    static_cast<Gdiplus::REAL>(tr.bottom - tr.top) + static_cast<Gdiplus::REAL>(S(4)),
+                    static_cast<Gdiplus::REAL>(tr.bottom - tr.top) + static_cast<Gdiplus::REAL>(S(8)),
                     static_cast<Gdiplus::REAL>(S(6)),
                     tFill, tBorder, 1.0f);
+                g.ResetClip();
 
                 if (isActive) {
-                    // Cover bottom border to merge seamlessly into tab body
+                    // Merge active tab seamlessly into body & draw crisp #76B900 top bar
                     Gdiplus::SolidBrush mergeBr(Gdiplus::Color(255, 244, 246, 248));
-                    g.FillRectangle(&mergeBr, tr.left + 1, S(97), (tr.right - tr.left) - 2, S(5));
-                    // 3px #76B900 green top accent bar
+                    g.FillRectangle(&mergeBr, tr.left + 1, S(97), (tr.right - tr.left) - 2, S(3));
                     Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 118, 185, 0));
-                    g.FillRectangle(&topBarBr, tr.left + S(4), tr.top, (tr.right - tr.left) - S(8), S(3));
+                    g.FillRectangle(&topBarBr, tr.left + S(5), tr.top, (tr.right - tr.left) - S(10), S(3));
                 }
 
                 SetBkMode(hdc, TRANSPARENT);
                 COLORREF col = isActive ? RGB(78, 130, 0) : RGB(56, 66, 76);
                 SetTextColor(hdc, col);
 
-                RECT icRc{ tr.left + S(10), tr.top + S(2), tr.left + S(28), tr.bottom };
-                HGDIOBJ oldF = SelectObject(hdc, hIconFont);
-                DrawTextW(hdc, tabIcons[i], -1, &icRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if (tabIcons[i]) {
+                    RECT icRc{ tr.left + S(10), tr.top + S(2), tr.left + S(28), tr.bottom };
+                    HGDIOBJ oldF = SelectObject(hdc, hIconFont);
+                    DrawTextW(hdc, tabIcons[i], -1, &icRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(hdc, oldF);
+                } else {
+                    // Crisp GDI+ vector document/log icon for Tab 2
+                    Gdiplus::Color dCol(255, GetRValue(col), GetGValue(col), GetBValue(col));
+                    Gdiplus::Pen dPen(dCol, 1.3f);
+                    float dx = static_cast<float>(tr.left + S(13));
+                    float dy = static_cast<float>(tr.top + (tr.bottom - tr.top) / 2 - S(6));
+                    float dw = static_cast<float>(S(11));
+                    float dh = static_cast<float>(S(13));
+                    g.DrawRectangle(&dPen, dx, dy, dw, dh);
+                    g.DrawLine(&dPen, dx + 2.5f, dy + 4.0f,  dx + dw - 2.5f, dy + 4.0f);
+                    g.DrawLine(&dPen, dx + 2.5f, dy + 7.0f,  dx + dw - 2.5f, dy + 7.0f);
+                    g.DrawLine(&dPen, dx + 2.5f, dy + 10.0f, dx + dw - 4.5f, dy + 10.0f);
+                }
 
-                RECT txRc{ tr.left + S(30), tr.top + S(2), tr.right - S(6), tr.bottom };
-                SelectObject(hdc, isActive ? hBoldFont : hFont);
-                DrawTextW(hdc, tabLabels[i], -1, &txRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                RECT txRc{ tr.left + S(31), tr.top + S(2), tr.right - S(6), tr.bottom };
+                HGDIOBJ oldF = SelectObject(hdc, isActive ? hBoldFont : hFont);
+                DrawTextW(hdc, tabLabels[i], -1, &txRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SelectObject(hdc, oldF);
             }
         }
@@ -2478,9 +2534,22 @@ struct GuiApp {
             HGDIOBJ oldF = SelectObject(hdc, hFont);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(44, 54, 64));
-            DrawTextW(hdc, statusTipText.c_str(), -1, &tipRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(hdc, statusTipText.c_str(), -1, &tipRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
+
+        // Blit only the dirty region atomically to screen (zero flicker!)
+        int bx = dirtyRc.left;
+        int by = dirtyRc.top;
+        int bw = dirtyRc.right - dirtyRc.left;
+        int bh = dirtyRc.bottom - dirtyRc.top;
+        if (bw > 0 && bh > 0) {
+            BitBlt(screenHdc, bx, by, bw, bh, hdc, bx, by, SRCCOPY);
+        }
+
+        SelectObject(hdc, oldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(hdc);
     }
 
     HWND CreateCtrl(const wchar_t* cls, const wchar_t* text, DWORD style,
@@ -2710,21 +2779,26 @@ struct GuiApp {
         }
     }
 
-    void InvalidateTelemetryCard() const {
-        if (activeTab == 0) {
-            RECT rc{ S(14), S(320), S(546), S(488) };
-            InvalidateRect(hwnd, &rc, FALSE);
+    void ApplyTelemetry(const TelemetryPillData& next) {
+        if (next != telem) {
+            telem = next;
+            if (activeTab == 0) {
+                RECT rc{ S(14), S(320), S(546), S(488) };
+                InvalidateRect(hwnd, &rc, FALSE);
+            }
         }
     }
 
     void UpdateTelemetryUi() {
         InputSource uiSrc = GetSelectedSource();
+        TelemetryPillData next;
+
         if (!engine.IsRunning()) {
-            SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), uiSrc == InputSource::BluetoothA2dp ? L"(Not connected)" : L"(Bluetooth A2DP inactive)");
-            telem = TelemetryPillData{};
-            telem.state     = L"Stopped";
-            telem.codec     = uiSrc == InputSource::WifiUdp ? L"PCM 16-bit (UDP)" : (uiSrc == InputSource::BluetoothA2dp ? L"LDAC / aptX HD" : L"WASAPI Line-In");
-            InvalidateTelemetryCard();
+            std::wstring track = (uiSrc == InputSource::BluetoothA2dp) ? L"(Not connected)" : L"(Bluetooth A2DP inactive)";
+            if (GetEditText(IDC_ED_BT_TRACK) != track) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), track.c_str());
+            next.state = L"Stopped";
+            next.codec = uiSrc == InputSource::WifiUdp ? L"PCM 16-bit (UDP)" : (uiSrc == InputSource::BluetoothA2dp ? L"LDAC / aptX HD" : L"WASAPI Line-In");
+            ApplyTelemetry(next);
             return;
         }
 
@@ -2747,7 +2821,7 @@ struct GuiApp {
             std::wstring trackText = t.nowPlaying.empty()
                 ? (t.peerAddr.empty() ? L"Waiting for phone..." : L"Connected (" + t.peerAddr + L")")
                 : t.nowPlaying;
-            SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), trackText.c_str());
+            if (GetEditText(IDC_ED_BT_TRACK) != trackText) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), trackText.c_str());
 
             if (trayAdded && !t.nowPlaying.empty()) {
                 nid.uFlags = NIF_TIP;
@@ -2761,44 +2835,42 @@ struct GuiApp {
             bufOss << std::fixed << std::setprecision(1) << t.bufferCurMs << L" / " << t.bufferTargetMs << L" ms";
             driftOss << std::showpos << std::fixed << std::setprecision(0) << t.driftPpm << std::noshowpos << L" ppm";
 
-            telem.state         = stateStr;
-            telem.stateActive   = (t.state == BtTelemetry::State::Streaming || t.state == BtTelemetry::State::Connected);
-            telem.codec         = t.codecInfo.empty() ? L"Idle" : t.codecInfo;
-            telem.codecActive   = !t.codecInfo.empty();
-            telem.bufFill       = bufOss.str();
-            telem.drift         = driftOss.str();
-            telem.btVol         = std::to_wstring(t.avrcpVolumePct) + L"%";
-            telem.gap           = L"N/A (USB)";
-            telem.lostLate      = L"N/A";
-            telem.underruns     = std::to_wstring(t.underruns);
-            telem.overruns      = std::to_wstring(t.overruns);
-            telem.rate          = std::to_wstring(t.inSampleRate) + L" Hz";
-            telem.underrunAlert = (t.underruns > 0);
-            telem.overrunAlert  = (t.overruns > 0);
-            telem.lostAlert     = false;
-            InvalidateTelemetryCard();
+            next.state         = stateStr;
+            next.stateActive   = (t.state == BtTelemetry::State::Streaming || t.state == BtTelemetry::State::Connected);
+            next.codec         = t.codecInfo.empty() ? L"Idle" : t.codecInfo;
+            next.codecActive   = !t.codecInfo.empty();
+            next.bufFill       = bufOss.str();
+            next.drift         = driftOss.str();
+            next.btVol         = std::to_wstring(t.avrcpVolumePct) + L"%";
+            next.gap           = L"N/A (USB)";
+            next.lostLate      = L"N/A";
+            next.underruns     = std::to_wstring(t.underruns);
+            next.overruns      = std::to_wstring(t.overruns);
+            next.rate          = std::to_wstring(t.inSampleRate) + L" Hz";
+            next.underrunAlert = (t.underruns > 0);
+            next.overrunAlert  = (t.overruns > 0);
+            next.lostAlert     = false;
+            ApplyTelemetry(next);
             return;
         }
 
-        SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), L"(Available in Bluetooth A2DP mode)");
+        const wchar_t* nonBtTrack = L"(Available in Bluetooth A2DP mode)";
+        if (GetEditText(IDC_ED_BT_TRACK) != nonBtTrack) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), nonBtTrack);
 
         if (!engine.IsWifiSession()) {
-            telem.state         = L"Streaming";
-            telem.stateActive   = true;
-            telem.codec         = L"WASAPI Line-In";
-            telem.codecActive   = true;
-            telem.bufFill       = L"Hardware";
-            telem.drift         = L"0 ppm";
-            telem.btVol         = L"N/A";
-            telem.gap           = L"N/A";
-            telem.lostLate      = L"N/A";
-            telem.underruns     = L"0";
-            telem.overruns      = L"0";
-            telem.rate          = L"48000 Hz";
-            telem.underrunAlert = false;
-            telem.overrunAlert  = false;
-            telem.lostAlert     = false;
-            InvalidateTelemetryCard();
+            next.state         = L"Streaming";
+            next.stateActive   = true;
+            next.codec         = L"WASAPI Line-In";
+            next.codecActive   = true;
+            next.bufFill       = L"Hardware";
+            next.drift         = L"0 ppm";
+            next.btVol         = L"N/A";
+            next.gap           = L"N/A";
+            next.lostLate      = L"N/A";
+            next.underruns     = L"0";
+            next.overruns      = L"0";
+            next.rate          = L"48000 Hz";
+            ApplyTelemetry(next);
             return;
         }
 
@@ -2817,22 +2889,22 @@ struct GuiApp {
         driftOss << std::showpos << std::fixed << std::setprecision(0) << t.driftPpm << std::noshowpos << L" ppm";
         gapOss   << std::fixed << std::setprecision(1) << t.arrivalAvgMs << L" / " << t.arrivalP99Ms << L" / " << t.arrivalMaxMs << L" ms";
 
-        telem.state         = stateStr;
-        telem.stateActive   = (t.state == UdpTelemetry::State::Streaming || t.state == UdpTelemetry::State::Silent);
-        telem.codec         = t.senderIp.empty() ? L"UDP PCM 48k/16b" : (L"UDP (" + t.senderIp + L")");
-        telem.codecActive   = !t.senderIp.empty();
-        telem.bufFill       = bufOss.str();
-        telem.drift         = driftOss.str();
-        telem.btVol         = L"App";
-        telem.gap           = gapOss.str();
-        telem.lostLate      = std::to_wstring(t.lostPackets) + L" / " + std::to_wstring(t.latePackets);
-        telem.underruns     = std::to_wstring(t.underruns);
-        telem.overruns      = std::to_wstring(t.overruns);
-        telem.rate          = L"48000 Hz";
-        telem.underrunAlert = (t.underruns > 0);
-        telem.overrunAlert  = (t.overruns > 0);
-        telem.lostAlert     = (t.lostPackets > 0);
-        InvalidateTelemetryCard();
+        next.state         = stateStr;
+        next.stateActive   = (t.state == UdpTelemetry::State::Streaming || t.state == UdpTelemetry::State::Silent);
+        next.codec         = t.senderIp.empty() ? L"UDP PCM 48k/16b" : (L"UDP (" + t.senderIp + L")");
+        next.codecActive   = !t.senderIp.empty();
+        next.bufFill       = bufOss.str();
+        next.drift         = driftOss.str();
+        next.btVol         = L"App";
+        next.gap           = gapOss.str();
+        next.lostLate      = std::to_wstring(t.lostPackets) + L" / " + std::to_wstring(t.latePackets);
+        next.underruns     = std::to_wstring(t.underruns);
+        next.overruns      = std::to_wstring(t.overruns);
+        next.rate          = L"48000 Hz";
+        next.underrunAlert = (t.underruns > 0);
+        next.overrunAlert  = (t.overruns > 0);
+        next.lostAlert     = (t.lostPackets > 0);
+        ApplyTelemetry(next);
     }
 
     void RefreshTaskStatus() {
@@ -3076,7 +3148,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
             if (g_app) {
-                g_app->PaintWindow(hdc);
+                g_app->PaintWindow(hdc, ps.rcPaint);
             }
             EndPaint(hwnd, &ps);
             return 0;
