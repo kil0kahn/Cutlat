@@ -40,6 +40,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -1951,6 +1952,7 @@ struct GuiApp {
     HBRUSH hBrushBg = nullptr;
     HBRUSH hBrushCard = nullptr;
     HBRUSH hBrushStatusBar = nullptr;
+    HBRUSH hBrushDisabledEdit = nullptr;
     int dpi = 96;
     int activeTab = 0;
     int hoverTab = -1;
@@ -1969,8 +1971,16 @@ struct GuiApp {
     HICON hIconRunSm  = nullptr;
     HICON hIconStopSm = nullptr;
 
+    struct RoundedEditFrame {
+        HWND hwnd = nullptr;
+        int tabPage = -1;
+        int x = 0, y = 0, w = 0, h = 0;
+    };
+
     std::vector<HWND> tabCtrls[3];
     std::vector<HWND> cardCtrls;
+    std::vector<RoundedEditFrame> editFrames;
+    std::unordered_map<int, bool> customChecked;
 
     NOTIFYICONDATAW nid{};
     bool trayAdded = false;
@@ -1999,15 +2009,43 @@ struct GuiApp {
         return s;
     }
 
+    bool IsCustomCheckId(int id) const {
+        switch (id) {
+            case IDC_CHK_EXCL_IN:
+            case IDC_CHK_EXCL_OUT:
+            case IDC_CHK_DSP_EN:
+            case IDC_CHK_LR_HS:
+            case IDC_CHK_CLOSE_TRAY:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool IsCustomRadioId(int id) const {
+        return id == IDC_RAD_SRC_LINEIN || id == IDC_RAD_SRC_WIFI || id == IDC_RAD_SRC_BT;
+    }
+
     bool IsChecked(int id) const {
+        if (IsCustomCheckId(id) || IsCustomRadioId(id)) {
+            auto it = customChecked.find(id);
+            return (it != customChecked.end()) ? it->second : false;
+        }
         return SendMessageW(Ctrl(id), BM_GETCHECK, 0, 0) == BST_CHECKED;
     }
 
-    void SetChecked(int id, bool v) const {
+    void SetChecked(int id, bool v) {
+        if (IsCustomCheckId(id) || IsCustomRadioId(id)) {
+            customChecked[id] = v;
+            HWND h = Ctrl(id);
+            if (h) InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
         SendMessageW(Ctrl(id), BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
     }
 
     bool IsOwnerDrawButtonId(int id) const {
+        if (IsCustomCheckId(id) || IsCustomRadioId(id)) return true;
         switch (id) {
             case IDC_BTN_START_STOP:
             case IDC_BTN_SAVE:
@@ -2099,7 +2137,7 @@ struct GuiApp {
     void SetStatusTip(const std::wstring& tip) {
         if (tip == statusTipText) return;
         statusTipText = tip;
-        RECT rc{ 0, S(556), S(560), S(584) };
+        RECT rc{ 0, S(576), S(560), S(604) };
         InvalidateRect(hwnd, &rc, FALSE);
     }
 
@@ -2178,11 +2216,87 @@ struct GuiApp {
         SetStatusTip(L"Ready  |  Hover over any button or field for details.");
     }
 
-    void DrawStyledButton(const DRAWITEMSTRUCT* dis) const {
-        if (!dis) return;
+    void DrawCustomToggle(const DRAWITEMSTRUCT* dis) const {
         HDC hdc = dis->hDC;
         RECT rc = dis->rcItem;
         int id = static_cast<int>(dis->CtlID);
+        bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+        bool hovered  = (!disabled && dis->hwndItem == hoverCtrl);
+        bool checked  = IsChecked(id);
+        bool isRadio  = IsCustomRadioId(id);
+
+        Gdiplus::Graphics g(hdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        Gdiplus::Color parentBg = IsCardChild(dis->hwndItem)
+            ? Gdiplus::Color(255, 255, 255, 255)
+            : Gdiplus::Color(255, 244, 246, 248);
+        Gdiplus::SolidBrush parentBr(parentBg);
+        g.FillRectangle(&parentBr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+
+        float boxSz = static_cast<float>(S(15));
+        float bx = static_cast<float>(rc.left + S(1));
+        float by = (rc.top + rc.bottom - boxSz) * 0.5f;
+
+        Gdiplus::Color greenFill = disabled ? Gdiplus::Color(255, 168, 198, 132) : Gdiplus::Color(255, 118, 185, 0);
+        Gdiplus::Color unchkBdr  = disabled ? Gdiplus::Color(255, 198, 204, 210)
+                                 : (hovered ? Gdiplus::Color(255, 118, 185, 0) : Gdiplus::Color(255, 152, 164, 176));
+
+        if (isRadio) {
+            Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 255, 255, 255));
+            g.FillEllipse(&whiteBr, bx, by, boxSz, boxSz);
+            Gdiplus::Pen ringPen(checked ? greenFill : unchkBdr, checked ? 1.8f : 1.3f);
+            g.DrawEllipse(&ringPen, bx + 0.5f, by + 0.5f, boxSz - 1.0f, boxSz - 1.0f);
+            if (checked) {
+                float dotSz = boxSz * 0.46f;
+                float dx = bx + (boxSz - dotSz) * 0.5f;
+                float dy = by + (boxSz - dotSz) * 0.5f;
+                Gdiplus::SolidBrush dotBr(greenFill);
+                g.FillEllipse(&dotBr, dx, dy, dotSz, dotSz);
+            }
+        } else {
+            if (checked) {
+                FillAndStrokeRoundRect(g, bx, by, boxSz, boxSz, static_cast<Gdiplus::REAL>(S(3)),
+                                       greenFill, greenFill, 1.0f);
+                Gdiplus::Pen chkPen(Gdiplus::Color(255, 255, 255, 255), 1.9f);
+                chkPen.SetStartCap(Gdiplus::LineCapRound);
+                chkPen.SetEndCap(Gdiplus::LineCapRound);
+                chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::PointF pts[3] = {
+                    { bx + boxSz * 0.22f, by + boxSz * 0.52f },
+                    { bx + boxSz * 0.43f, by + boxSz * 0.74f },
+                    { bx + boxSz * 0.78f, by + boxSz * 0.28f }
+                };
+                g.DrawLines(&chkPen, pts, 3);
+            } else {
+                FillAndStrokeRoundRect(g, bx + 0.5f, by + 0.5f, boxSz - 1.0f, boxSz - 1.0f,
+                                       static_cast<Gdiplus::REAL>(S(3)),
+                                       Gdiplus::Color(255, 255, 255, 255), unchkBdr, 1.3f);
+            }
+        }
+
+        wchar_t label[128] = {};
+        GetWindowTextW(dis->hwndItem, label, 128);
+        RECT txtRc{ rc.left + S(21), rc.top, rc.right, rc.bottom };
+        HFONT useF = (id == IDC_CHK_DSP_EN) ? hBoldFont : hFont;
+        HGDIOBJ oldF = SelectObject(hdc, useF);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, disabled ? RGB(144, 152, 160) : RGB(28, 36, 44));
+        DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, oldF);
+    }
+
+    void DrawStyledButton(const DRAWITEMSTRUCT* dis) const {
+        if (!dis) return;
+        int id = static_cast<int>(dis->CtlID);
+        if (IsCustomCheckId(id) || IsCustomRadioId(id)) {
+            DrawCustomToggle(dis);
+            return;
+        }
+
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
 
         bool disabled = (dis->itemState & ODS_DISABLED) != 0;
         bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
@@ -2202,91 +2316,59 @@ struct GuiApp {
         // Button theme colors (matching mockups)
         Gdiplus::Color fillCol(255, 255, 255, 255);
         Gdiplus::Color borderCol(255, 198, 206, 214);
-        COLORREF glyphColor = RGB(78, 130, 0); // Olive-Green accent
-        const wchar_t* glyph = L"\uE73E";
-        const wchar_t* textLabel = nullptr;
-        bool largeGlyph = false;
+        COLORREF glyphColor = RGB(78, 130, 0);
 
         switch (id) {
             case IDC_BTN_START_STOP:
-                largeGlyph = true;
                 if (engine.IsRunning()) {
-                    glyph = L"\uE71A"; // Stop square
                     glyphColor = RGB(196, 43, 28);
                     fillCol   = Gdiplus::Color(255, 253, 240, 238);
                     borderCol = Gdiplus::Color(255, 224, 150, 140);
                 } else {
-                    glyph = L"\uE768"; // Play triangle
                     glyphColor = RGB(78, 130, 0);
                     fillCol   = Gdiplus::Color(255, 244, 250, 236);
                     borderCol = Gdiplus::Color(255, 162, 201, 108);
                 }
                 break;
             case IDC_BTN_SAVE:
-                largeGlyph = true;
-                glyph = L"\uE74E"; // Floppy
-                glyphColor = RGB(78, 130, 0);
-                fillCol   = Gdiplus::Color(255, 246, 250, 240);
-                borderCol = Gdiplus::Color(255, 174, 206, 128);
-                break;
             case IDC_BTN_TRAY:
-                largeGlyph = true;
-                glyph = L"\uE74B"; // Down arrow
                 glyphColor = RGB(78, 130, 0);
                 fillCol   = Gdiplus::Color(255, 246, 250, 240);
                 borderCol = Gdiplus::Color(255, 174, 206, 128);
                 break;
             case IDC_BTN_CLOSE_APP:
-                glyph = nullptr;
-                textLabel = L"Close";
                 glyphColor = RGB(36, 44, 52);
                 fillCol   = Gdiplus::Color(255, 255, 255, 255);
                 borderCol = Gdiplus::Color(255, 196, 204, 212);
                 break;
             case IDC_BTN_REFRESH:
-                glyph = L"\uE72C";
                 glyphColor = RGB(68, 114, 14);
                 break;
             case IDC_BTN_APPLY_WIFI:
             case IDC_BTN_RELOAD_DSP:
-                glyph = L"\uE73E";
                 glyphColor = RGB(78, 130, 0);
                 fillCol   = Gdiplus::Color(255, 242, 249, 232);
                 borderCol = Gdiplus::Color(255, 162, 201, 108);
                 break;
             case IDC_BTN_BT_CONNECT:
-                glyph = L"\uE702";
-                textLabel = L"BT";
-                glyphColor = RGB(60, 106, 12);
-                break;
             case IDC_BTN_BT_PREV:
-                glyph = L"\uE892";
-                glyphColor = RGB(60, 96, 18);
-                break;
             case IDC_BTN_BT_PLAYPAUSE:
-                glyph = btPlayingUi ? L"\uE769" : L"\uE768";
-                glyphColor = RGB(60, 96, 18);
-                break;
             case IDC_BTN_BT_NEXT:
-                glyph = L"\uE893";
-                glyphColor = RGB(60, 96, 18);
+                glyphColor = RGB(60, 98, 16);
                 break;
             case IDC_BTN_BROWSE_LR:
             case IDC_BTN_BROWSE_SUB:
-                glyph = nullptr; // Drawn as crisp GDI+ vector folder icon
                 glyphColor = RGB(92, 140, 20);
                 fillCol   = Gdiplus::Color(255, 242, 249, 232);
                 borderCol = Gdiplus::Color(255, 168, 202, 120);
                 break;
             case IDC_BTN_CLEAR_LR:
             case IDC_BTN_CLEAR_SUB:
-                glyph = L"\uE711";
                 glyphColor = RGB(196, 77, 41);
                 fillCol   = Gdiplus::Color(255, 253, 240, 235);
                 borderCol = Gdiplus::Color(255, 228, 160, 136);
                 break;
             case IDC_BTN_TASK:
-                glyph = taskInstalled ? L"\uE74D" : L"\uE823";
                 glyphColor = taskInstalled ? RGB(196, 43, 28) : RGB(78, 130, 0);
                 fillCol   = Gdiplus::Color(255, 255, 255, 255);
                 borderCol = Gdiplus::Color(255, 186, 198, 208);
@@ -2315,20 +2397,23 @@ struct GuiApp {
             static_cast<Gdiplus::REAL>(S(5)),
             fillCol, borderCol, 1.0f);
 
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, glyphColor);
         RECT textRc = rc;
         if (pressed) OffsetRect(&textRc, 0, 1);
 
+        Gdiplus::Color icCol(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
+        Gdiplus::SolidBrush icBr(icCol);
+        Gdiplus::Pen icPen(icCol, 1.6f);
+        icPen.SetStartCap(Gdiplus::LineCapRound);
+        icPen.SetEndCap(Gdiplus::LineCapRound);
+        icPen.SetLineJoin(Gdiplus::LineJoinRound);
+
+        float cx = (textRc.left + textRc.right) * 0.5f;
+        float cy = (textRc.top + textRc.bottom) * 0.5f;
+
         if (id == IDC_BTN_START_STOP) {
-            // Crisp mathematically centered GDI+ Play triangle / Stop square
-            Gdiplus::Color c(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
-            Gdiplus::SolidBrush br(c);
-            float cx = (textRc.left + textRc.right) * 0.5f;
-            float cy = (textRc.top + textRc.bottom) * 0.5f;
             if (engine.IsRunning()) {
                 float sz = static_cast<float>(S(11));
-                g.FillRectangle(&br, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz);
+                FillAndStrokeRoundRect(g, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz, 1.5f, icCol, icCol, 0.0f);
             } else {
                 float r = static_cast<float>(S(6));
                 Gdiplus::PointF tri[3] = {
@@ -2336,21 +2421,86 @@ struct GuiApp {
                     { cx + r * 0.95f, cy },
                     { cx - r * 0.7f, cy + r }
                 };
-                g.FillPolygon(&br, tri, 3);
+                g.FillPolygon(&icBr, tri, 3);
             }
+        } else if (id == IDC_BTN_SAVE) {
+            // Crisp GDI+ vector Floppy Disk
+            float sz = static_cast<float>(S(14));
+            float x0 = cx - sz * 0.5f, y0 = cy - sz * 0.5f;
+            Gdiplus::PointF body[5] = {
+                { x0, y0 }, { x0 + sz - 3.5f, y0 }, { x0 + sz, y0 + 3.5f },
+                { x0 + sz, y0 + sz }, { x0, y0 + sz }
+            };
+            g.FillPolygon(&icBr, body, 5);
+            Gdiplus::SolidBrush cutBr(fillCol);
+            g.FillRectangle(&cutBr, x0 + 3.0f, y0 + 1.0f, sz - 7.5f, 4.5f);
+            g.FillRectangle(&cutBr, x0 + 2.8f, y0 + sz - 5.8f, sz - 5.6f, 4.8f);
+        } else if (id == IDC_BTN_TRAY) {
+            // Crisp GDI+ vector Down Arrow
+            float h = static_cast<float>(S(12));
+            g.DrawLine(&icPen, cx, cy - h * 0.5f, cx, cy + h * 0.45f);
+            Gdiplus::PointF chev[3] = {
+                { cx - 4.2f, cy + 1.0f }, { cx, cy + h * 0.48f }, { cx + 4.2f, cy + 1.0f }
+            };
+            g.DrawLines(&icPen, chev, 3);
+        } else if (id == IDC_BTN_REFRESH) {
+            // Crisp GDI+ vector Circular Refresh Arrow
+            float r = static_cast<float>(S(5));
+            g.DrawArc(&icPen, cx - r, cy - r, r * 2.0f, r * 2.0f, -35.0f, 295.0f);
+            Gdiplus::PointF head[3] = {
+                { cx + r - 3.0f, cy - r + 0.5f },
+                { cx + r + 1.0f, cy - r + 2.2f },
+                { cx + r - 0.5f, cy - r - 2.2f }
+            };
+            g.FillPolygon(&icBr, head, 3);
+        } else if (id == IDC_BTN_APPLY_WIFI || id == IDC_BTN_RELOAD_DSP) {
+            // Crisp GDI+ vector Checkmark
+            Gdiplus::Pen chkPen(icCol, 2.0f);
+            chkPen.SetStartCap(Gdiplus::LineCapRound);
+            chkPen.SetEndCap(Gdiplus::LineCapRound);
+            chkPen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::PointF pts[3] = {
+                { cx - 4.8f, cy + 0.4f }, { cx - 1.2f, cy + 4.2f }, { cx + 5.4f, cy - 4.2f }
+            };
+            g.DrawLines(&chkPen, pts, 3);
+        } else if (id == IDC_BTN_CLEAR_LR || id == IDC_BTN_CLEAR_SUB) {
+            // Crisp GDI+ vector X
+            float r = static_cast<float>(S(4));
+            Gdiplus::Pen xPen(icCol, 1.8f);
+            xPen.SetStartCap(Gdiplus::LineCapRound);
+            xPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawLine(&xPen, cx - r, cy - r, cx + r, cy + r);
+            g.DrawLine(&xPen, cx + r, cy - r, cx - r, cy + r);
+        } else if (id == IDC_BTN_BT_CONNECT) {
+            // Crisp GDI+ vector Bluetooth Rune + centered "BT" text
+            float bx = cx - static_cast<float>(S(11));
+            float bh = static_cast<float>(S(5));
+            Gdiplus::Pen btPen(icCol, 1.35f);
+            btPen.SetLineJoin(Gdiplus::LineJoinRound);
+            Gdiplus::PointF rune[6] = {
+                { bx - 2.6f, cy - bh * 0.55f },
+                { bx + 2.6f, cy + bh * 0.55f },
+                { bx,        cy + bh },
+                { bx,        cy - bh },
+                { bx + 2.6f, cy - bh * 0.55f },
+                { bx - 2.6f, cy + bh * 0.55f }
+            };
+            g.DrawLines(&btPen, rune, 6);
+
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, glyphColor);
+            HGDIOBJ oldF = SelectObject(hdc, hBoldFont);
+            RECT lblRc{ static_cast<int>(bx + S(6)), textRc.top, textRc.right - S(4), textRc.bottom };
+            DrawTextW(hdc, L"BT", -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, oldF);
         } else if (id == IDC_BTN_BT_PREV || id == IDC_BTN_BT_NEXT || id == IDC_BTN_BT_PLAYPAUSE) {
-            // Crisp mathematically centered GDI+ media transport icons
-            Gdiplus::Color c(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
-            Gdiplus::SolidBrush br(c);
-            float cx = (textRc.left + textRc.right) * 0.5f;
-            float cy = (textRc.top + textRc.bottom) * 0.5f;
             float h = static_cast<float>(S(9));
             if (id == IDC_BTN_BT_PLAYPAUSE) {
                 if (btPlayingUi) {
                     float bw = static_cast<float>(S(3));
                     float gap = static_cast<float>(S(3));
-                    g.FillRectangle(&br, cx - bw - gap * 0.5f, cy - h * 0.5f, bw, h);
-                    g.FillRectangle(&br, cx + gap * 0.5f,      cy - h * 0.5f, bw, h);
+                    g.FillRectangle(&icBr, cx - bw - gap * 0.5f, cy - h * 0.5f, bw, h);
+                    g.FillRectangle(&icBr, cx + gap * 0.5f,      cy - h * 0.5f, bw, h);
                 } else {
                     float r = static_cast<float>(S(5));
                     Gdiplus::PointF tri[3] = {
@@ -2358,19 +2508,19 @@ struct GuiApp {
                         { cx + r * 0.9f,  cy },
                         { cx - r * 0.65f, cy + r }
                     };
-                    g.FillPolygon(&br, tri, 3);
+                    g.FillPolygon(&icBr, tri, 3);
                 }
             } else if (id == IDC_BTN_BT_PREV) {
                 float barW = static_cast<float>(S(2));
                 float triW = static_cast<float>(S(6));
                 float leftX = cx - (barW + triW + 1.0f) * 0.5f;
-                g.FillRectangle(&br, leftX, cy - h * 0.5f, barW, h);
+                g.FillRectangle(&icBr, leftX, cy - h * 0.5f, barW, h);
                 Gdiplus::PointF tri[3] = {
                     { leftX + barW + 1.0f,        cy },
                     { leftX + barW + 1.0f + triW, cy - h * 0.5f },
                     { leftX + barW + 1.0f + triW, cy + h * 0.5f }
                 };
-                g.FillPolygon(&br, tri, 3);
+                g.FillPolygon(&icBr, tri, 3);
             } else {
                 float barW = static_cast<float>(S(2));
                 float triW = static_cast<float>(S(6));
@@ -2380,57 +2530,46 @@ struct GuiApp {
                     { leftX + triW, cy },
                     { leftX,        cy + h * 0.5f }
                 };
-                g.FillPolygon(&br, tri, 3);
-                g.FillRectangle(&br, leftX + triW + 1.0f, cy - h * 0.5f, barW, h);
+                g.FillPolygon(&icBr, tri, 3);
+                g.FillRectangle(&icBr, leftX + triW + 1.0f, cy - h * 0.5f, barW, h);
             }
         } else if (id == IDC_BTN_BROWSE_LR || id == IDC_BTN_BROWSE_SUB) {
-            // Crisp GDI+ vector folder icon (immune to font glyph differences)
-            Gdiplus::Color fCol(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
-            Gdiplus::Pen fPen(fCol, 1.4f);
-            Gdiplus::SolidBrush fBr(Gdiplus::Color(48, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor)));
-            float cx = (textRc.left + textRc.right) * 0.5f;
-            float cy = (textRc.top + textRc.bottom) * 0.5f;
-            float fw = static_cast<float>(S(14));
+            // Crisp GDI+ filled green folder icon matching mockup
+            float fw = static_cast<float>(S(15));
             float fh = static_cast<float>(S(10));
             float fx = cx - fw * 0.5f;
             float fy = cy - fh * 0.5f + 1.0f;
             Gdiplus::PointF pts[6] = {
-                { fx, fy - 2.0f },
-                { fx + fw * 0.38f, fy - 2.0f },
-                { fx + fw * 0.48f, fy },
+                { fx, fy - 2.2f },
+                { fx + fw * 0.40f, fy - 2.2f },
+                { fx + fw * 0.50f, fy },
                 { fx + fw, fy },
                 { fx + fw, fy + fh },
                 { fx, fy + fh }
             };
-            g.FillPolygon(&fBr, pts, 6);
-            g.DrawPolygon(&fPen, pts, 6);
-        } else if (glyph && textLabel) {
-            // Measured & centered Bluetooth icon + "BT" label
-            SIZE szGlyph{}, szLbl{};
-            HGDIOBJ oldF = SelectObject(hdc, hIconFont);
-            GetTextExtentPoint32W(hdc, glyph, static_cast<int>(wcslen(glyph)), &szGlyph);
-            SelectObject(hdc, hBoldFont);
-            GetTextExtentPoint32W(hdc, textLabel, static_cast<int>(wcslen(textLabel)), &szLbl);
-
-            int gap = S(2);
-            int totalW = szGlyph.cx + gap + szLbl.cx;
-            int startX = textRc.left + ((textRc.right - textRc.left) - totalW) / 2;
-
-            RECT iconRc{ startX, textRc.top, startX + szGlyph.cx, textRc.bottom };
-            SelectObject(hdc, hIconFont);
-            DrawTextW(hdc, glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-            RECT lblRc{ startX + szGlyph.cx + gap, textRc.top, startX + totalW + S(2), textRc.bottom };
-            SelectObject(hdc, hBoldFont);
-            DrawTextW(hdc, textLabel, -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(hdc, oldF);
-        } else if (glyph) {
-            HGDIOBJ oldF = SelectObject(hdc, largeGlyph ? hIconFontLg : hIconFont);
-            DrawTextW(hdc, glyph, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(hdc, oldF);
-        } else if (textLabel) {
+            g.FillPolygon(&icBr, pts, 6);
+            Gdiplus::SolidBrush tabHi(Gdiplus::Color(70, 255, 255, 255));
+            g.FillRectangle(&tabHi, fx + 1.5f, fy + 2.0f, fw - 3.0f, 1.5f);
+        } else if (id == IDC_BTN_TASK) {
+            if (!taskInstalled) {
+                // Crisp GDI+ Clock icon
+                float r = static_cast<float>(S(6));
+                g.DrawEllipse(&icPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+                g.DrawLine(&icPen, cx, cy, cx, cy - r * 0.58f);
+                g.DrawLine(&icPen, cx, cy, cx + r * 0.48f, cy + r * 0.2f);
+            } else {
+                // Crisp GDI+ Trash Can icon
+                float tw = static_cast<float>(S(10));
+                float th = static_cast<float>(S(11));
+                g.DrawLine(&icPen, cx - tw * 0.65f, cy - th * 0.35f, cx + tw * 0.65f, cy - th * 0.35f);
+                g.DrawRectangle(&icPen, cx - tw * 0.45f, cy - th * 0.35f, tw * 0.9f, th * 0.85f);
+                g.DrawLine(&icPen, cx - tw * 0.2f, cy - th * 0.55f, cx + tw * 0.2f, cy - th * 0.55f);
+            }
+        } else if (id == IDC_BTN_CLOSE_APP) {
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, glyphColor);
             HGDIOBJ oldF = SelectObject(hdc, hFont);
-            DrawTextW(hdc, textLabel, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(hdc, L"Close", -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
     }
@@ -2570,7 +2709,6 @@ struct GuiApp {
             g.DrawLine(&linePen, 0, S(114), cw, S(114));
 
             const wchar_t* tabLabels[3] = { L"Audio & Bridge", L"2.1 DSP & EQ", L"Log & Startup" };
-            const wchar_t* tabIcons[3]  = { L"\uE7F6", L"\uE9D9", nullptr };
 
             for (int i = 0; i < 3; ++i) {
                 RECT tr = GetTabRect(i);
@@ -2584,7 +2722,6 @@ struct GuiApp {
                     ? Gdiplus::Color(255, 202, 210, 218)
                     : Gdiplus::Color(255, 210, 218, 225);
 
-                // Clip tab cleanly at y=114 so bottom corners never hang below divider
                 g.SetClip(Gdiplus::Rect(tr.left, tr.top, tr.right - tr.left, (isActive ? S(115) : S(114)) - tr.top));
                 FillAndStrokeRoundRect(g,
                     static_cast<Gdiplus::REAL>(tr.left) + 0.5f,
@@ -2605,23 +2742,41 @@ struct GuiApp {
                 SetBkMode(hdc, TRANSPARENT);
                 COLORREF col = isActive ? RGB(78, 130, 0) : RGB(56, 66, 76);
                 SetTextColor(hdc, col);
+                Gdiplus::Color vCol(255, GetRValue(col), GetGValue(col), GetBValue(col));
+                Gdiplus::Pen vPen(vCol, 1.45f);
+                vPen.SetStartCap(Gdiplus::LineCapRound);
+                vPen.SetEndCap(Gdiplus::LineCapRound);
+                vPen.SetLineJoin(Gdiplus::LineJoinRound);
+                Gdiplus::SolidBrush vBr(vCol);
 
-                if (tabIcons[i]) {
-                    RECT icRc{ tr.left + S(10), tr.top + S(2), tr.left + S(28), tr.bottom };
-                    HGDIOBJ oldF = SelectObject(hdc, hIconFont);
-                    DrawTextW(hdc, tabIcons[i], -1, &icRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                    SelectObject(hdc, oldF);
+                float icx = static_cast<float>(tr.left + S(19));
+                float icy = static_cast<float>(tr.top + (tr.bottom - tr.top) / 2 + S(1));
+
+                if (i == 0) {
+                    // Crisp GDI+ Vector Headphones
+                    float r = static_cast<float>(S(5));
+                    g.DrawArc(&vPen, icx - r, icy - r - 1.0f, r * 2.0f, r * 2.0f, 180.0f, 180.0f);
+                    FillAndStrokeRoundRect(g, icx - r - 1.2f, icy - 0.5f, 3.2f, 5.5f, 1.2f, vCol, vCol, 0.0f);
+                    FillAndStrokeRoundRect(g, icx + r - 2.0f, icy - 0.5f, 3.2f, 5.5f, 1.2f, vCol, vCol, 0.0f);
+                } else if (i == 1) {
+                    // Crisp GDI+ Vector Waveform Pulse (matching mockup)
+                    Gdiplus::PointF wpts[7] = {
+                        { icx - 7.0f, icy },
+                        { icx - 4.2f, icy },
+                        { icx - 2.2f, icy - 5.2f },
+                        { icx + 0.4f, icy + 5.2f },
+                        { icx + 2.8f, icy - 3.0f },
+                        { icx + 4.6f, icy },
+                        { icx + 7.0f, icy }
+                    };
+                    g.DrawLines(&vPen, wpts, 7);
                 } else {
-                    Gdiplus::Color dCol(255, GetRValue(col), GetGValue(col), GetBValue(col));
-                    Gdiplus::Pen dPen(dCol, 1.3f);
-                    float dx = static_cast<float>(tr.left + S(13));
-                    float dy = static_cast<float>(tr.top + (tr.bottom - tr.top) / 2 - S(6));
-                    float dw = static_cast<float>(S(11));
-                    float dh = static_cast<float>(S(13));
-                    g.DrawRectangle(&dPen, dx, dy, dw, dh);
-                    g.DrawLine(&dPen, dx + 2.5f, dy + 4.0f,  dx + dw - 2.5f, dy + 4.0f);
-                    g.DrawLine(&dPen, dx + 2.5f, dy + 7.0f,  dx + dw - 2.5f, dy + 7.0f);
-                    g.DrawLine(&dPen, dx + 2.5f, dy + 10.0f, dx + dw - 4.5f, dy + 10.0f);
+                    // Crisp GDI+ Vector Document / Log
+                    float dx = icx - 5.5f, dy = icy - 6.5f;
+                    g.DrawRectangle(&vPen, dx, dy, 11.0f, 13.0f);
+                    g.DrawLine(&vPen, dx + 2.5f, dy + 4.0f,  dx + 8.5f, dy + 4.0f);
+                    g.DrawLine(&vPen, dx + 2.5f, dy + 7.0f,  dx + 8.5f, dy + 7.0f);
+                    g.DrawLine(&vPen, dx + 2.5f, dy + 10.0f, dx + 6.5f, dy + 10.0f);
                 }
 
                 RECT txRc{ tr.left + S(31), tr.top + S(2), tr.right - S(6), tr.bottom };
@@ -2634,7 +2789,7 @@ struct GuiApp {
         // 4. Tab-Specific Rounded Cards, Marquee Now Playing & Telemetry Pills
         if (activeTab == 0) {
             DrawSectionCard(g, hdc, 14, 124, 532, 204, L"INPUT SOURCE & BRIDGE");
-            DrawSectionCard(g, hdc, 14, 336, 532, 168, L"LIVE TELEMETRY (1 HZ)");
+            DrawSectionCard(g, hdc, 14, 336, 532, 188, L"LIVE TELEMETRY (1 HZ)");
 
             // Custom GDI+ Now Playing Marquee Pill (x: 196..534, y: 295..319)
             {
@@ -2696,23 +2851,48 @@ struct GuiApp {
 
             DrawTelemetryPill(g, hdc,  26, 470, 246, 22, L"Overruns (O)",  telem.overruns,  grayFill,  grayBdr,  telem.overrunAlert ? errRed : okGreen);
             DrawTelemetryPill(g, hdc, 286, 470, 248, 22, L"Source Rate",   telem.rate,      grayFill,  grayBdr,  darkTxt);
+
+            // Subtle Target note matching mockup
+            RECT noteRc{ S(26), S(498), S(534), S(518) };
+            HGDIOBJ oldF = SelectObject(hdc, hSubFont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(96, 108, 118));
+            DrawTextW(hdc, L"Target: Keep Underruns (U) and Overruns (O) at 0 during steady playback.", -1, &noteRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, oldF);
         } else if (activeTab == 1) {
             DrawSectionCard(g, hdc, 14, 124, 532,  68, L"ENABLE BUILT-IN 2.1 DSP");
             DrawSectionCard(g, hdc, 14, 200, 532, 102, L"CROSSOVER, GAIN & ALIGNMENT");
             DrawSectionCard(g, hdc, 14, 310, 532,  62, L"LR HIGH-SHELF");
-            DrawSectionCard(g, hdc, 14, 380, 532, 124, L"EAPO / REW CALIBRATION EQ FILES");
+            DrawSectionCard(g, hdc, 14, 380, 532, 144, L"EAPO / REW CALIBRATION EQ FILES");
         } else if (activeTab == 2) {
-            DrawSectionCard(g, hdc, 14, 124, 532, 380, L"WINDOWS AUTO-START & SESSION LOG");
+            DrawSectionCard(g, hdc, 14, 124, 532, 400, L"WINDOWS AUTO-START & SESSION LOG");
         }
 
-        // 5. Bottom Status Tip Bar (y: 556..584)
+        // Paint crisp rounded borders around all borderless EDIT boxes on active tab
+        HWND focusedWnd = GetFocus();
+        for (const auto& ef : editFrames) {
+            if (ef.tabPage != activeTab) continue;
+            bool en = IsWindowEnabled(ef.hwnd) != FALSE;
+            bool foc = (ef.hwnd == focusedWnd);
+            Gdiplus::Color fillCol = en ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 242, 245, 248);
+            Gdiplus::Color bdrCol  = foc ? Gdiplus::Color(255, 118, 185, 0) : Gdiplus::Color(255, 198, 206, 214);
+            FillAndStrokeRoundRect(g,
+                static_cast<Gdiplus::REAL>(S(ef.x)) + 0.5f,
+                static_cast<Gdiplus::REAL>(S(ef.y)) + 0.5f,
+                static_cast<Gdiplus::REAL>(S(ef.w)) - 1.0f,
+                static_cast<Gdiplus::REAL>(S(ef.h)) - 1.0f,
+                static_cast<Gdiplus::REAL>(S(5)),
+                fillCol, bdrCol, foc ? 1.4f : 1.0f);
+        }
+
+        // 5. Bottom Status Tip Bar (y: 576..604)
         {
             Gdiplus::SolidBrush sbBr(Gdiplus::Color(255, 232, 237, 241));
-            g.FillRectangle(&sbBr, 0, S(556), cw, ch - S(556));
+            g.FillRectangle(&sbBr, 0, S(576), cw, ch - S(576));
             Gdiplus::Pen topPen(Gdiplus::Color(255, 206, 214, 222), 1.0f);
-            g.DrawLine(&topPen, 0, S(556), cw, S(556));
+            g.DrawLine(&topPen, 0, S(576), cw, S(576));
 
-            RECT tipRc{ S(14), S(557), cw - S(14), ch };
+            RECT tipRc{ S(14), S(577), cw - S(14), ch };
             HGDIOBJ oldF = SelectObject(hdc, hFont);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(44, 54, 64));
@@ -2952,6 +3132,7 @@ struct GuiApp {
 
         UpdateSourceControlStates();
         UpdateTelemetryUi();
+        InvalidateRect(hwnd, nullptr, FALSE);
 
         if (trayAdded) {
             nid.uFlags = NIF_ICON | NIF_TIP;
@@ -3041,11 +3222,19 @@ struct GuiApp {
         return out;
     }
 
+    HWND CreateRoundedEdit(const wchar_t* text, DWORD style, int x, int y, int w, int h,
+                           int id, HFONT customFont, int tabPage) {
+        // Inset borderless EDIT inside a GDI+ rounded frame (no 3D sunken bevel!)
+        HWND e = CreateCtrl(L"EDIT", text, style, x + 5, y + 3, w - 10, h - 6, id, 0, customFont, tabPage, true);
+        editFrames.push_back({ e, tabPage, x, y, w, h });
+        return e;
+    }
+
     void ApplyTelemetry(const TelemetryPillData& next) {
         if (next != telem) {
             telem = next;
             if (activeTab == 0) {
-                RECT rc{ S(14), S(336), S(546), S(504) };
+                RECT rc{ S(14), S(336), S(546), S(524) };
                 InvalidateRect(hwnd, &rc, FALSE);
             }
         }
@@ -3286,37 +3475,38 @@ struct GuiApp {
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
 
-        hBrushBg        = CreateSolidBrush(RGB(244, 246, 248));
-        hBrushCard      = CreateSolidBrush(RGB(255, 255, 255));
-        hBrushStatusBar = CreateSolidBrush(RGB(232, 237, 241));
+        hBrushBg           = CreateSolidBrush(RGB(244, 246, 248));
+        hBrushCard         = CreateSolidBrush(RGB(255, 255, 255));
+        hBrushStatusBar    = CreateSolidBrush(RGB(232, 237, 241));
+        hBrushDisabledEdit = CreateSolidBrush(RGB(242, 245, 248));
 
         // ====================================================================
         // TAB 0: Audio & Bridge (inside rounded card y: 124..328)
         // ====================================================================
-        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 28, 154, 118, 20, IDC_RAD_SRC_LINEIN, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Wi-Fi (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 166, 154, 96, 20, IDC_RAD_SRC_WIFI, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Bluetooth (LDAC / aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 282, 154, 184, 20, IDC_RAD_SRC_BT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_OWNERDRAW | WS_TABSTOP, 28, 154, 124, 20, IDC_RAD_SRC_LINEIN, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Wi-Fi (UDP)", BS_OWNERDRAW | WS_TABSTOP, 166, 154, 102, 20, IDC_RAD_SRC_WIFI, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Bluetooth (LDAC / aptX)", BS_OWNERDRAW | WS_TABSTOP, 282, 154, 188, 20, IDC_RAD_SRC_BT, 0, nullptr, 0, true);
 
         CreateCtrl(L"STATIC", L"Capture Device", 0, 28, 184, 94, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 128, 180, 368, 220, IDC_CB_INPUT, 0, nullptr, 0, true);
+        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 128, 180, 368, 220, IDC_CB_INPUT, 0, nullptr, 0, true);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 179, 32, 24, IDC_BTN_REFRESH, 0, nullptr, 0, true);
 
         CreateCtrl(L"STATIC", L"Output Device", 0, 28, 212, 94, 18, 0, 0, nullptr, 0, true);
         CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 128, 208, 406, 220, IDC_CB_OUTPUT, 0, nullptr, 0, true);
 
-        CreateCtrl(L"BUTTON", L"Exclusive Capture (~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 238, 186, 20, IDC_CHK_EXCL_IN, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_AUTOCHECKBOX | WS_TABSTOP, 226, 238, 260, 20, IDC_CHK_EXCL_OUT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Exclusive Capture (~3 ms)", BS_OWNERDRAW | WS_TABSTOP, 28, 238, 186, 20, IDC_CHK_EXCL_IN, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_OWNERDRAW | WS_TABSTOP, 226, 238, 270, 20, IDC_CHK_EXCL_OUT, 0, nullptr, 0, true);
 
-        // Wireless Bridge Parameters Row
+        // Wireless Bridge Parameters Row (clean rounded edit boxes)
         CreateCtrl(L"STATIC", L"UDP Port", 0, 28, 268, 54, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 265, 52, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE, nullptr, 0, true);
+        CreateRoundedEdit(L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 264, 54, 24, IDC_ED_UDP_PORT, nullptr, 0);
 
         CreateCtrl(L"STATIC", L"Buffer (ms)", 0, 146, 268, 64, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 212, 265, 46, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE, nullptr, 0, true);
-        CreateCtrl(L"STATIC", L"(15-80 ms)", 0, 262, 268, 68, 18, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
+        CreateRoundedEdit(L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 212, 264, 48, 24, IDC_ED_WIFI_BUF, nullptr, 0);
+        CreateCtrl(L"STATIC", L"(15-80 ms)", 0, 264, 268, 68, 18, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
 
         CreateCtrl(L"STATIC", L"Trim (dB)", 0, 338, 268, 54, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 394, 265, 50, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE, nullptr, 0, true);
+        CreateRoundedEdit(L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 394, 264, 52, 24, IDC_ED_WIFI_TRIM, nullptr, 0);
 
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 264, 32, 24, IDC_BTN_APPLY_WIFI, 0, nullptr, 0, true);
 
@@ -3327,60 +3517,60 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 156, 295, 32, 24, IDC_BTN_BT_NEXT, 0, nullptr, 0, true);
 
         // ====================================================================
-        // TAB 1: 2.1 DSP & EQ (4 rounded cards, +16 px for taller header)
+        // TAB 1: 2.1 DSP & EQ (4 rounded cards)
         // ====================================================================
-        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 150, 260, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
+        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_OWNERDRAW | WS_TABSTOP, 28, 150, 270, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
         CreateCtrl(L"STATIC", L"Maps stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output", 0, 28, 170, 490, 16, 0, 0, hSubFont, 1, true);
 
         CreateCtrl(L"STATIC", L"Crossover (Hz)", 0, 28, 234, 86, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 231, 60, 22, IDC_ED_XO_HZ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 230, 62, 24, IDC_ED_XO_HZ, nullptr, 1);
 
         CreateCtrl(L"STATIC", L"Sub Preamp (dB)", 0, 194, 234, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 231, 58, 22, IDC_ED_SUB_PREAMP, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 230, 60, 24, IDC_ED_SUB_PREAMP, nullptr, 1);
 
         CreateCtrl(L"STATIC", L"Master Trim (dB)", 0, 366, 234, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 231, 62, 22, IDC_ED_MASTER_TRIM, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 230, 64, 24, IDC_ED_MASTER_TRIM, nullptr, 1);
 
         CreateCtrl(L"STATIC", L"LR Delay (ms)", 0, 28, 266, 86, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 118, 263, 60, 22, IDC_ED_LR_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 118, 262, 62, 24, IDC_ED_LR_DELAY, nullptr, 1);
 
         CreateCtrl(L"STATIC", L"Sub Delay (ms)", 0, 194, 266, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 263, 58, 22, IDC_ED_SUB_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 262, 60, 24, IDC_ED_SUB_DELAY, nullptr, 1);
 
-        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 342, 102, 20, IDC_CHK_LR_HS, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_OWNERDRAW | WS_TABSTOP, 28, 342, 108, 20, IDC_CHK_LR_HS, 0, nullptr, 1, true);
         CreateCtrl(L"STATIC", L"Freq (Hz)", 0, 146, 343, 54, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 340, 64, 22, IDC_ED_LR_HS_FREQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 339, 66, 24, IDC_ED_LR_HS_FREQ, nullptr, 1);
         CreateCtrl(L"STATIC", L"Gain (dB)", 0, 286, 343, 56, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 340, 60, 22, IDC_ED_LR_HS_GAIN, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 339, 62, 24, IDC_ED_LR_HS_GAIN, nullptr, 1);
 
         CreateCtrl(L"STATIC", L"LR EQ (.txt)", 0, 28, 412, 76, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 409, 354, 22, IDC_ED_LR_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 408, 354, 24, IDC_ED_LR_EQ, nullptr, 1);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 408, 32, 24, IDC_BTN_BROWSE_LR, 0, nullptr, 1, true);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 408, 32, 24, IDC_BTN_CLEAR_LR, 0, nullptr, 1, true);
 
         CreateCtrl(L"STATIC", L"Sub EQ (.txt)", 0, 28, 444, 76, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 441, 354, 22, IDC_ED_SUB_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 440, 354, 24, IDC_ED_SUB_EQ, nullptr, 1);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 440, 32, 24, IDC_BTN_BROWSE_SUB, 0, nullptr, 1, true);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 440, 32, 24, IDC_BTN_CLEAR_SUB, 0, nullptr, 1, true);
 
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 472, 32, 24, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 480, 32, 26, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
 
         // ====================================================================
-        // TAB 2: Log & Startup (inside rounded card y: 124..504)
+        // TAB 2: Log & Startup (inside rounded card y: 124..524)
         // ====================================================================
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 28, 154, 38, 26, IDC_BTN_TASK, 0, nullptr, 2, true);
         CreateCtrl(L"STATIC", L"Task Scheduler: Checking...", 0, 74, 159, 456, 18, IDC_ST_TASK_STATUS, 0, nullptr, 2, true);
 
-        CreateCtrl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                   28, 190, 504, 302, IDC_ED_LOG, WS_EX_CLIENTEDGE, hMonoFont, 2, true);
+        CreateRoundedEdit(L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
+                          28, 190, 504, 320, IDC_ED_LOG, hMonoFont, 2);
 
-        // --- Persistent Bottom Icon Action Bar (y: 514..548) ---
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 14, 514, 42, 30, IDC_BTN_START_STOP);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 62, 514, 42, 30, IDC_BTN_SAVE);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 110, 514, 42, 30, IDC_BTN_TRAY);
-        CreateCtrl(L"BUTTON", L"Close to tray", BS_AUTOCHECKBOX | WS_TABSTOP, 166, 519, 108, 20, IDC_CHK_CLOSE_TRAY);
-        CreateCtrl(L"STATIC", L"Cutlat v2.5", SS_RIGHT, 386, 521, 74, 18);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 515, 78, 28, IDC_BTN_CLOSE_APP);
+        // --- Persistent Bottom Icon Action Bar (y: 534..568) ---
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 14, 534, 42, 30, IDC_BTN_START_STOP);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 62, 534, 42, 30, IDC_BTN_SAVE);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 110, 534, 42, 30, IDC_BTN_TRAY);
+        CreateCtrl(L"BUTTON", L"Close to tray", BS_OWNERDRAW | WS_TABSTOP, 166, 539, 114, 20, IDC_CHK_CLOSE_TRAY);
+        CreateCtrl(L"STATIC", L"Cutlat v2.5", SS_RIGHT, 386, 541, 74, 18);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 535, 78, 28, IDC_BTN_CLOSE_APP);
     }
 };
 
@@ -3476,10 +3666,20 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_CTLCOLORBTN: {
             HWND ctrl = reinterpret_cast<HWND>(lParam);
             if (g_app) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
                 wchar_t cls[32] = {};
                 GetClassNameW(ctrl, cls, 32);
-                if (_wcsicmp(cls, L"Edit") != 0) {
-                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                if (_wcsicmp(cls, L"Edit") == 0) {
+                    if (IsWindowEnabled(ctrl)) {
+                        SetBkColor(hdc, RGB(255, 255, 255));
+                        SetTextColor(hdc, RGB(30, 38, 46));
+                        return reinterpret_cast<LRESULT>(g_app->hBrushCard);
+                    } else {
+                        SetBkColor(hdc, RGB(242, 245, 248));
+                        SetTextColor(hdc, RGB(140, 148, 156));
+                        return reinterpret_cast<LRESULT>(g_app->hBrushDisabledEdit);
+                    }
+                } else {
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, RGB(30, 38, 46));
                     return reinterpret_cast<LRESULT>(g_app->IsCardChild(ctrl) ? g_app->hBrushCard : g_app->hBrushBg);
@@ -3525,13 +3725,28 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
+            if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (lParam != 0 && g_app->IsOwnerDrawButtonId(id) && code != BN_CLICKED) {
+                return 0;
+            }
+            if (code == BN_CLICKED && g_app->IsCustomCheckId(id)) {
+                g_app->SetChecked(id, !g_app->IsChecked(id));
+            }
             switch (id) {
                 case IDC_RAD_SRC_LINEIN:
                 case IDC_RAD_SRC_WIFI:
                 case IDC_RAD_SRC_BT:
+                    g_app->SetChecked(IDC_RAD_SRC_LINEIN, id == IDC_RAD_SRC_LINEIN);
+                    g_app->SetChecked(IDC_RAD_SRC_WIFI,   id == IDC_RAD_SRC_WIFI);
+                    g_app->SetChecked(IDC_RAD_SRC_BT,     id == IDC_RAD_SRC_BT);
                     g_app->SyncWirelessFieldsToUi(g_app->GetSelectedSource());
                     g_app->UpdateSourceControlStates();
                     g_app->UpdateTelemetryUi();
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     break;
 
                 case IDC_BTN_APPLY_WIFI:
@@ -3570,6 +3785,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDC_CHK_DSP_EN:
                 case IDC_CHK_LR_HS:
                     g_app->UpdateDspControlStates();
+                    InvalidateRect(hwnd, nullptr, FALSE);
                     break;
 
                 case IDC_BTN_BROWSE_LR:
@@ -3683,9 +3899,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (g_app->hMonoFont)       DeleteObject(g_app->hMonoFont);
             if (g_app->hIconFont)       DeleteObject(g_app->hIconFont);
             if (g_app->hIconFontLg)     DeleteObject(g_app->hIconFontLg);
-            if (g_app->hBrushBg)        DeleteObject(g_app->hBrushBg);
-            if (g_app->hBrushCard)      DeleteObject(g_app->hBrushCard);
-            if (g_app->hBrushStatusBar) DeleteObject(g_app->hBrushStatusBar);
+            if (g_app->hBrushBg)           DeleteObject(g_app->hBrushBg);
+            if (g_app->hBrushCard)         DeleteObject(g_app->hBrushCard);
+            if (g_app->hBrushStatusBar)    DeleteObject(g_app->hBrushStatusBar);
+            if (g_app->hBrushDisabledEdit) DeleteObject(g_app->hBrushDisabledEdit);
             PostQuitMessage(0);
             return 0;
     }
@@ -3934,7 +4151,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rc{ 0, 0, MulDiv(560, dpi, 96), MulDiv(584, dpi, 96) };
+    RECT rc{ 0, 0, MulDiv(560, dpi, 96), MulDiv(604, dpi, 96) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(
