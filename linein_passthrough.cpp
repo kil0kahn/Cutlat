@@ -2472,8 +2472,8 @@ struct GuiApp {
             g.DrawLine(&xPen, cx - r, cy - r, cx + r, cy + r);
             g.DrawLine(&xPen, cx + r, cy - r, cx - r, cy + r);
         } else if (id == IDC_BTN_BT_CONNECT) {
-            // Crisp GDI+ vector Bluetooth Rune + centered "BT" text
-            float bx = cx - static_cast<float>(S(11));
+            // Crisp GDI+ vector Bluetooth Rune + optically centered "BT" text
+            float bx = cx - static_cast<float>(S(10));
             float bh = static_cast<float>(S(5));
             Gdiplus::Pen btPen(icCol, 1.35f);
             btPen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -2490,7 +2490,7 @@ struct GuiApp {
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, glyphColor);
             HGDIOBJ oldF = SelectObject(hdc, hBoldFont);
-            RECT lblRc{ static_cast<int>(bx + S(6)), textRc.top, textRc.right - S(4), textRc.bottom };
+            RECT lblRc{ static_cast<int>(bx + S(6)), textRc.top + S(1), textRc.right - S(2), textRc.bottom + S(1) };
             DrawTextW(hdc, L"BT", -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (id == IDC_BTN_BT_PREV || id == IDC_BTN_BT_NEXT || id == IDC_BTN_BT_PLAYPAUSE) {
@@ -2860,10 +2860,10 @@ struct GuiApp {
             DrawTextW(hdc, L"Target: Keep Underruns (U) and Overruns (O) at 0 during steady playback.", -1, &noteRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (activeTab == 1) {
-            DrawSectionCard(g, hdc, 14, 124, 532,  68, L"ENABLE BUILT-IN 2.1 DSP");
-            DrawSectionCard(g, hdc, 14, 200, 532, 102, L"CROSSOVER, GAIN & ALIGNMENT");
-            DrawSectionCard(g, hdc, 14, 310, 532,  62, L"LR HIGH-SHELF");
-            DrawSectionCard(g, hdc, 14, 380, 532, 144, L"EAPO / REW CALIBRATION EQ FILES");
+            DrawSectionCard(g, hdc, 14, 124, 532,  60, nullptr);
+            DrawSectionCard(g, hdc, 14, 192, 532, 104, L"CROSSOVER, GAIN & ALIGNMENT");
+            DrawSectionCard(g, hdc, 14, 304, 532,  70, L"LR HIGH-SHELF");
+            DrawSectionCard(g, hdc, 14, 382, 532, 142, L"EAPO / REW CALIBRATION EQ FILES");
         } else if (activeTab == 2) {
             DrawSectionCard(g, hdc, 14, 124, 532, 400, L"WINDOWS AUTO-START & SESSION LOG");
         }
@@ -3225,7 +3225,11 @@ struct GuiApp {
     HWND CreateRoundedEdit(const wchar_t* text, DWORD style, int x, int y, int w, int h,
                            int id, HFONT customFont, int tabPage) {
         // Inset borderless EDIT inside a GDI+ rounded frame (no 3D sunken bevel!)
-        HWND e = CreateCtrl(L"EDIT", text, style, x + 5, y + 3, w - 10, h - 6, id, 0, customFont, tabPage, true);
+        // Single-line EDITs top-align text, so offset y by +5 px for optical vertical centering in 24 px boxes
+        bool multi = (style & ES_MULTILINE) != 0;
+        int iy = y + 5;
+        int ih = multi ? (h - 10) : (h - 8);
+        HWND e = CreateCtrl(L"EDIT", text, style, x + 6, iy, w - 12, ih, id, 0, customFont, tabPage, true);
         editFrames.push_back({ e, tabPage, x, y, w, h });
         return e;
     }
@@ -3498,14 +3502,14 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_OWNERDRAW | WS_TABSTOP, 226, 238, 270, 20, IDC_CHK_EXCL_OUT, 0, nullptr, 0, true);
 
         // Wireless Bridge Parameters Row (clean rounded edit boxes)
-        CreateCtrl(L"STATIC", L"UDP Port", 0, 28, 268, 54, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"UDP Port", SS_CENTERIMAGE, 28, 264, 54, 24, 0, 0, nullptr, 0, true);
         CreateRoundedEdit(L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 264, 54, 24, IDC_ED_UDP_PORT, nullptr, 0);
 
-        CreateCtrl(L"STATIC", L"Buffer (ms)", 0, 146, 268, 64, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Buffer (ms)", SS_CENTERIMAGE, 146, 264, 64, 24, 0, 0, nullptr, 0, true);
         CreateRoundedEdit(L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 212, 264, 48, 24, IDC_ED_WIFI_BUF, nullptr, 0);
-        CreateCtrl(L"STATIC", L"(15-80 ms)", 0, 264, 268, 68, 18, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"(15-80 ms)", SS_CENTERIMAGE, 264, 264, 68, 24, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
 
-        CreateCtrl(L"STATIC", L"Trim (dB)", 0, 338, 268, 54, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Trim (dB)", SS_CENTERIMAGE, 338, 264, 54, 24, 0, 0, nullptr, 0, true);
         CreateRoundedEdit(L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 394, 264, 52, 24, IDC_ED_WIFI_TRIM, nullptr, 0);
 
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 264, 32, 24, IDC_BTN_APPLY_WIFI, 0, nullptr, 0, true);
@@ -3519,41 +3523,41 @@ struct GuiApp {
         // ====================================================================
         // TAB 1: 2.1 DSP & EQ (4 rounded cards)
         // ====================================================================
-        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_OWNERDRAW | WS_TABSTOP, 28, 150, 270, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
-        CreateCtrl(L"STATIC", L"Maps stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output", 0, 28, 170, 490, 16, 0, 0, hSubFont, 1, true);
+        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_OWNERDRAW | WS_TABSTOP, 28, 135, 290, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
+        CreateCtrl(L"STATIC", L"Maps stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output", 0, 28, 159, 490, 16, 0, 0, hSubFont, 1, true);
 
-        CreateCtrl(L"STATIC", L"Crossover (Hz)", 0, 28, 234, 86, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 230, 62, 24, IDC_ED_XO_HZ, nullptr, 1);
+        CreateCtrl(L"STATIC", L"Crossover (Hz)", SS_CENTERIMAGE, 28, 228, 86, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 228, 62, 24, IDC_ED_XO_HZ, nullptr, 1);
 
-        CreateCtrl(L"STATIC", L"Sub Preamp (dB)", 0, 194, 234, 94, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 230, 60, 24, IDC_ED_SUB_PREAMP, nullptr, 1);
+        CreateCtrl(L"STATIC", L"Sub Preamp (dB)", SS_CENTERIMAGE, 194, 228, 94, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 228, 60, 24, IDC_ED_SUB_PREAMP, nullptr, 1);
 
-        CreateCtrl(L"STATIC", L"Master Trim (dB)", 0, 366, 234, 94, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 230, 64, 24, IDC_ED_MASTER_TRIM, nullptr, 1);
+        CreateCtrl(L"STATIC", L"Master Trim (dB)", SS_CENTERIMAGE, 366, 228, 94, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 228, 64, 24, IDC_ED_MASTER_TRIM, nullptr, 1);
 
-        CreateCtrl(L"STATIC", L"LR Delay (ms)", 0, 28, 266, 86, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"LR Delay (ms)", SS_CENTERIMAGE, 28, 262, 86, 24, 0, 0, nullptr, 1, true);
         CreateRoundedEdit(L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 118, 262, 62, 24, IDC_ED_LR_DELAY, nullptr, 1);
 
-        CreateCtrl(L"STATIC", L"Sub Delay (ms)", 0, 194, 266, 94, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"Sub Delay (ms)", SS_CENTERIMAGE, 194, 262, 94, 24, 0, 0, nullptr, 1, true);
         CreateRoundedEdit(L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 262, 60, 24, IDC_ED_SUB_DELAY, nullptr, 1);
 
         CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_OWNERDRAW | WS_TABSTOP, 28, 342, 108, 20, IDC_CHK_LR_HS, 0, nullptr, 1, true);
-        CreateCtrl(L"STATIC", L"Freq (Hz)", 0, 146, 343, 54, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 339, 66, 24, IDC_ED_LR_HS_FREQ, nullptr, 1);
-        CreateCtrl(L"STATIC", L"Gain (dB)", 0, 286, 343, 56, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 339, 62, 24, IDC_ED_LR_HS_GAIN, nullptr, 1);
+        CreateCtrl(L"STATIC", L"Freq (Hz)", SS_CENTERIMAGE, 146, 340, 54, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 340, 66, 24, IDC_ED_LR_HS_FREQ, nullptr, 1);
+        CreateCtrl(L"STATIC", L"Gain (dB)", SS_CENTERIMAGE, 286, 340, 56, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 340, 62, 24, IDC_ED_LR_HS_GAIN, nullptr, 1);
 
-        CreateCtrl(L"STATIC", L"LR EQ (.txt)", 0, 28, 412, 76, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 408, 354, 24, IDC_ED_LR_EQ, nullptr, 1);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 408, 32, 24, IDC_BTN_BROWSE_LR, 0, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 408, 32, 24, IDC_BTN_CLEAR_LR, 0, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"LR EQ (.txt)", SS_CENTERIMAGE, 28, 420, 76, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 420, 354, 24, IDC_ED_LR_EQ, nullptr, 1);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 420, 32, 24, IDC_BTN_BROWSE_LR, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 420, 32, 24, IDC_BTN_CLEAR_LR, 0, nullptr, 1, true);
 
-        CreateCtrl(L"STATIC", L"Sub EQ (.txt)", 0, 28, 444, 76, 18, 0, 0, nullptr, 1, true);
-        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 440, 354, 24, IDC_ED_SUB_EQ, nullptr, 1);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 440, 32, 24, IDC_BTN_BROWSE_SUB, 0, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 440, 32, 24, IDC_BTN_CLEAR_SUB, 0, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"Sub EQ (.txt)", SS_CENTERIMAGE, 28, 454, 76, 24, 0, 0, nullptr, 1, true);
+        CreateRoundedEdit(L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 454, 354, 24, IDC_ED_SUB_EQ, nullptr, 1);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 454, 32, 24, IDC_BTN_BROWSE_SUB, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 454, 32, 24, IDC_BTN_CLEAR_SUB, 0, nullptr, 1, true);
 
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 480, 32, 26, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 488, 32, 26, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
 
         // ====================================================================
         // TAB 2: Log & Startup (inside rounded card y: 124..524)
