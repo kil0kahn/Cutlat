@@ -11,6 +11,7 @@
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
@@ -82,6 +83,7 @@ static constexpr UINT IDM_TRAY_EXIT      = 4007;
 
 // Timer IDs
 static constexpr UINT_PTR IDT_TELEMETRY  = 1;
+static constexpr UINT_PTR IDT_MARQUEE    = 2;
 
 // Control IDs
 enum CtrlId {
@@ -1501,8 +1503,9 @@ private:
         }
 
         // 2. Initialize Input Source (Wi-Fi UDP or WASAPI Capture)
-        ComPtr<IAudioCaptureClient> capService;
-        ComPtr<IAudioRenderClient>  renService;
+        ComPtr<IAudioCaptureClient>  capService;
+        ComPtr<IAudioRenderClient>   renService;
+        ComPtr<IAudioEndpointVolume> renEndpointVol;
         if (FAILED(renBase->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(renService.Put())))) {
             cleanup();
             return 4;
@@ -1515,8 +1518,23 @@ private:
                 return 6;
             }
         } else if (useBt) {
+            renDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(renEndpointVol.Put()));
+
+            // Safe: renEndpointVol outlives m_btReceiver (cleanup() calls m_btReceiver.Stop() before RunSession returns)
+            IAudioEndpointVolume* epVolRaw = renEndpointVol.ptr;
+            BtReceiver::VolumeCallback volCb = nullptr;
+            if (epVolRaw) {
+                volCb = [epVolRaw](int vol0to127) -> bool {
+                    float scalar = std::clamp(static_cast<float>(vol0to127) / 127.0f, 0.0f, 1.0f);
+                    HRESULT hr1 = epVolRaw->SetMute(vol0to127 == 0 ? TRUE : FALSE, nullptr);
+                    HRESULT hr2 = epVolRaw->SetMasterVolumeLevelScalar(scalar, nullptr);
+                    return SUCCEEDED(hr1) && SUCCEEDED(hr2);
+                };
+            }
+
             if (!m_btReceiver.Start(GetExeDir(), static_cast<double>(sampleRate),
-                                    cfg.btBufferMs, cfg.btTrimDb, cfg.btAutoConnect, LogMsg)) {
+                                    cfg.btBufferMs, cfg.btTrimDb, cfg.btAutoConnect, LogMsg, std::move(volCb))) {
                 cleanup();
                 return 7;
             }
@@ -1939,6 +1957,11 @@ struct GuiApp {
     HWND hoverCtrl = nullptr;
     bool btPlayingUi = false;
     std::wstring statusTipText = L"Ready  |  Hover over any button or field for details.";
+    std::wstring nowPlayingText = L"(Bluetooth A2DP inactive)";
+    int marqueeOffsetPx = 0;
+    int marqueeDir = 1;       // +1 scrolling left, -1 scrolling right
+    int marqueePauseTicks = 30;
+    bool marqueeActive = false;
     TelemetryPillData telem;
 
     HICON hIconRunLg  = nullptr;
@@ -2012,8 +2035,8 @@ struct GuiApp {
         const int widths[3] = { 138, 128, 132 };
         int x = 14;
         for (int i = 0; i < idx; ++i) x += widths[i] + 6;
-        int topY = (idx == activeTab) ? 67 : 70;
-        return RECT{ S(x), S(topY), S(x + widths[idx]), S(98) };
+        int topY = (idx == activeTab) ? 83 : 86;
+        return RECT{ S(x), S(topY), S(x + widths[idx]), S(114) };
     }
 
     int HitTestTab(int mx, int my) const {
@@ -2076,22 +2099,83 @@ struct GuiApp {
     void SetStatusTip(const std::wstring& tip) {
         if (tip == statusTipText) return;
         statusTipText = tip;
-        RECT rc{ 0, S(542), S(560), S(568) };
+        RECT rc{ 0, S(556), S(560), S(584) };
         InvalidateRect(hwnd, &rc, FALSE);
     }
 
-    void UpdateHoverControl(HWND target) {
-        if (target == hoverCtrl) return;
-        HWND prev = hoverCtrl;
-        hoverCtrl = target;
-        if (prev && IsWindow(prev) && IsOwnerDrawButtonId(GetDlgCtrlID(prev))) {
+    const wchar_t* HitTestCustomTooltip(POINT pt) const {
+        // Tab strip tooltips
+        int tabHit = HitTestTab(pt.x, pt.y);
+        if (tabHit == 0) return L"Audio & Bridge: Select input/output devices, wireless settings, and live telemetry.";
+        if (tabHit == 1) return L"2.1 DSP & EQ: Configure 64-bit LR4 crossover, delays, high-shelf, and EAPO EQ files.";
+        if (tabHit == 2) return L"Log & Startup: Manage Windows logon auto-start and inspect the live session log.";
+
+        if (activeTab == 0) {
+            // Now Playing marquee pill
+            RECT npRc{ S(196), S(295), S(534), S(319) };
+            if (PtInRect(&npRc, pt)) return L"Now Playing: Live track artist & title received from phone over AVRCP.";
+
+            // Telemetry pill rows (2 columns x 5 rows)
+            struct PillHit { RECT r; const wchar_t* tip; };
+            const PillHit pills[] = {
+                { { S(26),  S(366), S(272), S(388) }, L"Link State: Current wireless receiver state (Listening / Ready / Buffering / Streaming)." },
+                { { S(286), S(366), S(534), S(388) }, L"Codec: Active Bluetooth codec & live bitrate, or Wi-Fi UDP PCM format." },
+                { { S(26),  S(392), S(272), S(414) }, L"Buffer Fill: Current jitter buffer level vs. target buffer in milliseconds." },
+                { { S(286), S(392), S(534), S(414) }, L"Clock Drift: Adaptive Hermite resampler PI drift correction in parts-per-million." },
+                { { S(26),  S(418), S(272), S(440) }, L"BT Volume: Live AVRCP Absolute Volume (0-100%) applied in 64-bit DSP." },
+                { { S(286), S(418), S(534), S(440) }, L"Arrival Gap (Wi-Fi): Average / p99 / max UDP packet inter-arrival time in ms." },
+                { { S(26),  S(444), S(272), S(466) }, L"Lost / Late (Wi-Fi): Dropped or out-of-window UDP packets since stream start." },
+                { { S(286), S(444), S(534), S(466) }, L"Underruns (U): Times buffer emptied during playback (target: 0; raise Buffer if climbing)." },
+                { { S(26),  S(470), S(272), S(492) }, L"Overruns (O): Times buffer exceeded max cap and trimmed excess frames (target: 0)." },
+                { { S(286), S(470), S(534), S(492) }, L"Source Rate: Incoming audio sample rate (48000 Hz matches Windows 1:1)." }
+            };
+            for (const auto& p : pills) {
+                if (PtInRect(&p.r, pt)) return p.tip;
+            }
+        }
+        return nullptr;
+    }
+
+    void UpdateHoverFromCursor() {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+
+        HWND hit = ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE);
+        if (hit == hwnd) hit = nullptr;
+
+        if (hit != hoverCtrl) {
+            HWND prev = hoverCtrl;
+            hoverCtrl = hit;
+            if (prev && IsWindow(prev) && IsOwnerDrawButtonId(GetDlgCtrlID(prev))) {
+                InvalidateRect(prev, nullptr, FALSE);
+            }
+            if (hit && IsWindow(hit) && IsOwnerDrawButtonId(GetDlgCtrlID(hit))) {
+                InvalidateRect(hit, nullptr, FALSE);
+            }
+        }
+
+        if (hit && IsWindow(hit)) {
+            int id = GetDlgCtrlID(hit);
+            if (id != 0) {
+                SetStatusTip(GetControlTooltip(id));
+                return;
+            }
+        }
+
+        const wchar_t* customTip = HitTestCustomTooltip(pt);
+        SetStatusTip(customTip ? customTip : L"Ready  |  Hover over any button or field for details.");
+    }
+
+    void ClearHoverState() {
+        if (hoverCtrl && IsWindow(hoverCtrl) && IsOwnerDrawButtonId(GetDlgCtrlID(hoverCtrl))) {
+            HWND prev = hoverCtrl;
+            hoverCtrl = nullptr;
             InvalidateRect(prev, nullptr, FALSE);
+        } else {
+            hoverCtrl = nullptr;
         }
-        if (target && IsWindow(target) && IsOwnerDrawButtonId(GetDlgCtrlID(target))) {
-            InvalidateRect(target, nullptr, FALSE);
-        }
-        int id = (target && IsWindow(target)) ? GetDlgCtrlID(target) : 0;
-        SetStatusTip(GetControlTooltip(id));
+        SetStatusTip(L"Ready  |  Hover over any button or field for details.");
     }
 
     void DrawStyledButton(const DRAWITEMSTRUCT* dis) const {
@@ -2236,7 +2320,70 @@ struct GuiApp {
         RECT textRc = rc;
         if (pressed) OffsetRect(&textRc, 0, 1);
 
-        if (id == IDC_BTN_BROWSE_LR || id == IDC_BTN_BROWSE_SUB) {
+        if (id == IDC_BTN_START_STOP) {
+            // Crisp mathematically centered GDI+ Play triangle / Stop square
+            Gdiplus::Color c(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
+            Gdiplus::SolidBrush br(c);
+            float cx = (textRc.left + textRc.right) * 0.5f;
+            float cy = (textRc.top + textRc.bottom) * 0.5f;
+            if (engine.IsRunning()) {
+                float sz = static_cast<float>(S(11));
+                g.FillRectangle(&br, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz);
+            } else {
+                float r = static_cast<float>(S(6));
+                Gdiplus::PointF tri[3] = {
+                    { cx - r * 0.7f, cy - r },
+                    { cx + r * 0.95f, cy },
+                    { cx - r * 0.7f, cy + r }
+                };
+                g.FillPolygon(&br, tri, 3);
+            }
+        } else if (id == IDC_BTN_BT_PREV || id == IDC_BTN_BT_NEXT || id == IDC_BTN_BT_PLAYPAUSE) {
+            // Crisp mathematically centered GDI+ media transport icons
+            Gdiplus::Color c(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
+            Gdiplus::SolidBrush br(c);
+            float cx = (textRc.left + textRc.right) * 0.5f;
+            float cy = (textRc.top + textRc.bottom) * 0.5f;
+            float h = static_cast<float>(S(9));
+            if (id == IDC_BTN_BT_PLAYPAUSE) {
+                if (btPlayingUi) {
+                    float bw = static_cast<float>(S(3));
+                    float gap = static_cast<float>(S(3));
+                    g.FillRectangle(&br, cx - bw - gap * 0.5f, cy - h * 0.5f, bw, h);
+                    g.FillRectangle(&br, cx + gap * 0.5f,      cy - h * 0.5f, bw, h);
+                } else {
+                    float r = static_cast<float>(S(5));
+                    Gdiplus::PointF tri[3] = {
+                        { cx - r * 0.65f, cy - r },
+                        { cx + r * 0.9f,  cy },
+                        { cx - r * 0.65f, cy + r }
+                    };
+                    g.FillPolygon(&br, tri, 3);
+                }
+            } else if (id == IDC_BTN_BT_PREV) {
+                float barW = static_cast<float>(S(2));
+                float triW = static_cast<float>(S(6));
+                float leftX = cx - (barW + triW + 1.0f) * 0.5f;
+                g.FillRectangle(&br, leftX, cy - h * 0.5f, barW, h);
+                Gdiplus::PointF tri[3] = {
+                    { leftX + barW + 1.0f,        cy },
+                    { leftX + barW + 1.0f + triW, cy - h * 0.5f },
+                    { leftX + barW + 1.0f + triW, cy + h * 0.5f }
+                };
+                g.FillPolygon(&br, tri, 3);
+            } else {
+                float barW = static_cast<float>(S(2));
+                float triW = static_cast<float>(S(6));
+                float leftX = cx - (barW + triW + 1.0f) * 0.5f;
+                Gdiplus::PointF tri[3] = {
+                    { leftX,        cy - h * 0.5f },
+                    { leftX + triW, cy },
+                    { leftX,        cy + h * 0.5f }
+                };
+                g.FillPolygon(&br, tri, 3);
+                g.FillRectangle(&br, leftX + triW + 1.0f, cy - h * 0.5f, barW, h);
+            }
+        } else if (id == IDC_BTN_BROWSE_LR || id == IDC_BTN_BROWSE_SUB) {
             // Crisp GDI+ vector folder icon (immune to font glyph differences)
             Gdiplus::Color fCol(255, GetRValue(glyphColor), GetGValue(glyphColor), GetBValue(glyphColor));
             Gdiplus::Pen fPen(fCol, 1.4f);
@@ -2258,14 +2405,23 @@ struct GuiApp {
             g.FillPolygon(&fBr, pts, 6);
             g.DrawPolygon(&fPen, pts, 6);
         } else if (glyph && textLabel) {
-            // Combined Bluetooth icon + "BT" label (matches mockup!)
-            RECT iconRc = textRc;
-            iconRc.right = textRc.left + (textRc.right - textRc.left) / 2;
+            // Measured & centered Bluetooth icon + "BT" label
+            SIZE szGlyph{}, szLbl{};
             HGDIOBJ oldF = SelectObject(hdc, hIconFont);
-            DrawTextW(hdc, glyph, -1, &iconRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            GetTextExtentPoint32W(hdc, glyph, static_cast<int>(wcslen(glyph)), &szGlyph);
             SelectObject(hdc, hBoldFont);
-            RECT lblRc = textRc;
-            lblRc.left = iconRc.right + S(2);
+            GetTextExtentPoint32W(hdc, textLabel, static_cast<int>(wcslen(textLabel)), &szLbl);
+
+            int gap = S(2);
+            int totalW = szGlyph.cx + gap + szLbl.cx;
+            int startX = textRc.left + ((textRc.right - textRc.left) - totalW) / 2;
+
+            RECT iconRc{ startX, textRc.top, startX + szGlyph.cx, textRc.bottom };
+            SelectObject(hdc, hIconFont);
+            DrawTextW(hdc, glyph, -1, &iconRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            RECT lblRc{ startX + szGlyph.cx + gap, textRc.top, startX + totalW + S(2), textRc.bottom };
+            SelectObject(hdc, hBoldFont);
             DrawTextW(hdc, textLabel, -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (glyph) {
@@ -2350,34 +2506,34 @@ struct GuiApp {
         Gdiplus::SolidBrush bodyBr(Gdiplus::Color(255, 244, 246, 248));
         g.FillRectangle(&bodyBr, 0, 0, cw, ch);
 
-        // 2. Dark Forest-Olive Header Banner (y: 0..60)
+        // 2. Taller Dark Forest-Olive Header Banner (y: 0..76)
         {
             Gdiplus::LinearGradientBrush hdrBr(
-                Gdiplus::Point(0, 0), Gdiplus::Point(cw, S(60)),
+                Gdiplus::Point(0, 0), Gdiplus::Point(cw, S(76)),
                 Gdiplus::Color(255, 24, 38, 22),
                 Gdiplus::Color(255, 38, 59, 32)
             );
-            g.FillRectangle(&hdrBr, 0, 0, cw, S(60));
+            g.FillRectangle(&hdrBr, 0, 0, cw, S(76));
 
-            // App Icon (36x36)
+            // App Icon (42x42 centered vertically at y=17)
             HICON hHdrIcon = engine.IsRunning() ? hIconRunLg : hIconStopLg;
             if (hHdrIcon) {
-                DrawIconEx(hdc, S(14), S(12), hHdrIcon, S(36), S(36), 0, nullptr, DI_NORMAL);
+                DrawIconEx(hdc, S(16), S(17), hHdrIcon, S(42), S(42), 0, nullptr, DI_NORMAL);
             }
 
-            // Title + Subtitle
+            // Title + Subtitle centered vertically with icon
             SetBkMode(hdc, TRANSPARENT);
             HGDIOBJ oldF = SelectObject(hdc, hTitleFont);
             SetTextColor(hdc, RGB(255, 255, 255));
-            RECT titleRc{ S(60), S(11), S(420), S(33) };
+            RECT titleRc{ S(68), S(16), S(426), S(40) };
             DrawTextW(hdc, L"Cutlat Audio Bridge & 2.1 DSP", -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             SelectObject(hdc, hSubFont);
             SetTextColor(hdc, RGB(188, 208, 182));
-            RECT subRc{ S(60), S(33), S(424), S(50) };
+            RECT subRc{ S(68), S(41), S(430), S(59) };
             DrawTextW(hdc, L"WASAPI Line-In  |  Wi-Fi UDP PCM  |  WinUSB LDAC / aptX HD", -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-            // Right-side Lime-Green Status Pill Badge
+            // Right-side Lime-Green Status Pill Badge (centered vertically in 76px header)
             const wchar_t* badgeTxt = L"STOPPED";
             Gdiplus::Color pillFill(255, 118, 185, 0);
             Gdiplus::Color pillBorder(255, 146, 212, 32);
@@ -2390,27 +2546,28 @@ struct GuiApp {
                 pillBorder = Gdiplus::Color(255, 156, 224, 52);
             }
             FillAndStrokeRoundRect(g,
-                static_cast<Gdiplus::REAL>(S(444)),
-                static_cast<Gdiplus::REAL>(S(16)),
-                static_cast<Gdiplus::REAL>(S(102)),
-                static_cast<Gdiplus::REAL>(S(28)),
+                static_cast<Gdiplus::REAL>(S(440)),
+                static_cast<Gdiplus::REAL>(S(22)),
+                static_cast<Gdiplus::REAL>(S(106)),
+                static_cast<Gdiplus::REAL>(S(32)),
                 static_cast<Gdiplus::REAL>(S(6)),
                 pillFill, pillBorder, 1.0f);
 
+            // Exact optical centering for uppercase status badge
             SelectObject(hdc, hBoldFont);
             SetTextColor(hdc, RGB(255, 255, 255));
-            RECT badgeRc{ S(444), S(16), S(546), S(44) };
+            RECT badgeRc{ S(440), S(23), S(546), S(54) };
             DrawTextW(hdc, badgeTxt, -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
 
-        // 3. Custom Rounded Tab Strip (y: 60..98) with clean clipping
+        // 3. Custom Rounded Tab Strip (y: 76..114) with clean clipping
         {
             Gdiplus::SolidBrush stripBr(Gdiplus::Color(255, 232, 237, 241));
-            g.FillRectangle(&stripBr, 0, S(60), cw, S(38));
+            g.FillRectangle(&stripBr, 0, S(76), cw, S(38));
 
             Gdiplus::Pen linePen(Gdiplus::Color(255, 206, 214, 222), 1.0f);
-            g.DrawLine(&linePen, 0, S(98), cw, S(98));
+            g.DrawLine(&linePen, 0, S(114), cw, S(114));
 
             const wchar_t* tabLabels[3] = { L"Audio & Bridge", L"2.1 DSP & EQ", L"Log & Startup" };
             const wchar_t* tabIcons[3]  = { L"\uE7F6", L"\uE9D9", nullptr };
@@ -2427,8 +2584,8 @@ struct GuiApp {
                     ? Gdiplus::Color(255, 202, 210, 218)
                     : Gdiplus::Color(255, 210, 218, 225);
 
-                // Clip tab cleanly at y=98 so bottom corners never hang below divider
-                g.SetClip(Gdiplus::Rect(tr.left, tr.top, tr.right - tr.left, (isActive ? S(99) : S(98)) - tr.top));
+                // Clip tab cleanly at y=114 so bottom corners never hang below divider
+                g.SetClip(Gdiplus::Rect(tr.left, tr.top, tr.right - tr.left, (isActive ? S(115) : S(114)) - tr.top));
                 FillAndStrokeRoundRect(g,
                     static_cast<Gdiplus::REAL>(tr.left) + 0.5f,
                     static_cast<Gdiplus::REAL>(tr.top) + 0.5f,
@@ -2439,9 +2596,8 @@ struct GuiApp {
                 g.ResetClip();
 
                 if (isActive) {
-                    // Merge active tab seamlessly into body & draw crisp #76B900 top bar
                     Gdiplus::SolidBrush mergeBr(Gdiplus::Color(255, 244, 246, 248));
-                    g.FillRectangle(&mergeBr, tr.left + 1, S(97), (tr.right - tr.left) - 2, S(3));
+                    g.FillRectangle(&mergeBr, tr.left + 1, S(113), (tr.right - tr.left) - 2, S(3));
                     Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 118, 185, 0));
                     g.FillRectangle(&topBarBr, tr.left + S(5), tr.top, (tr.right - tr.left) - S(10), S(3));
                 }
@@ -2456,7 +2612,6 @@ struct GuiApp {
                     DrawTextW(hdc, tabIcons[i], -1, &icRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     SelectObject(hdc, oldF);
                 } else {
-                    // Crisp GDI+ vector document/log icon for Tab 2
                     Gdiplus::Color dCol(255, GetRValue(col), GetGValue(col), GetBValue(col));
                     Gdiplus::Pen dPen(dCol, 1.3f);
                     float dx = static_cast<float>(tr.left + S(13));
@@ -2476,10 +2631,37 @@ struct GuiApp {
             }
         }
 
-        // 4. Tab-Specific Rounded Cards & Telemetry Pills
+        // 4. Tab-Specific Rounded Cards, Marquee Now Playing & Telemetry Pills
         if (activeTab == 0) {
-            DrawSectionCard(g, hdc, 14, 108, 532, 204, L"INPUT SOURCE & BRIDGE");
-            DrawSectionCard(g, hdc, 14, 320, 532, 168, L"LIVE TELEMETRY (1 HZ)");
+            DrawSectionCard(g, hdc, 14, 124, 532, 204, L"INPUT SOURCE & BRIDGE");
+            DrawSectionCard(g, hdc, 14, 336, 532, 168, L"LIVE TELEMETRY (1 HZ)");
+
+            // Custom GDI+ Now Playing Marquee Pill (x: 196..534, y: 295..319)
+            {
+                FillAndStrokeRoundRect(g,
+                    static_cast<Gdiplus::REAL>(S(196)) + 0.5f,
+                    static_cast<Gdiplus::REAL>(S(295)) + 0.5f,
+                    static_cast<Gdiplus::REAL>(S(338)) - 1.0f,
+                    static_cast<Gdiplus::REAL>(S(24)) - 1.0f,
+                    static_cast<Gdiplus::REAL>(S(5)),
+                    Gdiplus::Color(255, 240, 243, 246),
+                    Gdiplus::Color(255, 208, 216, 224),
+                    1.0f);
+
+                RECT clipRc{ S(204), S(296), S(526), S(318) };
+                HRGN hClip = CreateRectRgnIndirect(&clipRc);
+                SelectClipRgn(hdc, hClip);
+
+                HGDIOBJ oldF = SelectObject(hdc, hFont);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, engine.IsBtSession() ? RGB(28, 36, 44) : RGB(110, 120, 130));
+                RECT txtRc{ clipRc.left - marqueeOffsetPx, clipRc.top, clipRc.right + S(2000), clipRc.bottom };
+                DrawTextW(hdc, nowPlayingText.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(hdc, oldF);
+
+                SelectClipRgn(hdc, nullptr);
+                DeleteObject(hClip);
+            }
 
             Gdiplus::Color stateFill = telem.stateActive
                 ? Gdiplus::Color(255, 230, 244, 215)
@@ -2499,38 +2681,38 @@ struct GuiApp {
             COLORREF okGreen  = RGB(46, 125, 50);
             COLORREF errRed   = RGB(196, 43, 28);
 
-            // 2-Column GPU-Z Sensor Pill Grid (exact mockup layout!)
-            DrawTelemetryPill(g, hdc,  26, 350, 246, 22, L"Link State",    telem.state,     stateFill, stateBdr, stateTxt);
-            DrawTelemetryPill(g, hdc, 286, 350, 248, 22, L"Codec / Src",   telem.codec,     codecFill, codecBdr, codecTxt);
+            // 2-Column GPU-Z Sensor Pill Grid
+            DrawTelemetryPill(g, hdc,  26, 366, 246, 22, L"Link State",    telem.state,     stateFill, stateBdr, stateTxt);
+            DrawTelemetryPill(g, hdc, 286, 366, 248, 22, L"Codec",         telem.codec,     codecFill, codecBdr, codecTxt);
 
-            DrawTelemetryPill(g, hdc,  26, 376, 246, 22, L"Buffer Fill",   telem.bufFill,   grayFill,  grayBdr,  darkTxt);
-            DrawTelemetryPill(g, hdc, 286, 376, 248, 22, L"Clock Drift",   telem.drift,     grayFill,  grayBdr,  darkTxt);
+            DrawTelemetryPill(g, hdc,  26, 392, 246, 22, L"Buffer Fill",   telem.bufFill,   grayFill,  grayBdr,  darkTxt);
+            DrawTelemetryPill(g, hdc, 286, 392, 248, 22, L"Clock Drift",   telem.drift,     grayFill,  grayBdr,  darkTxt);
 
-            DrawTelemetryPill(g, hdc,  26, 402, 246, 22, L"BT Volume",     telem.btVol,     grayFill,  grayBdr,  darkTxt);
-            DrawTelemetryPill(g, hdc, 286, 402, 248, 22, L"Arrival Gap",   telem.gap,       grayFill,  grayBdr,  darkTxt);
+            DrawTelemetryPill(g, hdc,  26, 418, 246, 22, L"BT Volume",     telem.btVol,     grayFill,  grayBdr,  darkTxt);
+            DrawTelemetryPill(g, hdc, 286, 418, 248, 22, L"Arrival Gap",   telem.gap,       grayFill,  grayBdr,  darkTxt);
 
-            DrawTelemetryPill(g, hdc,  26, 428, 246, 22, L"Lost / Late",   telem.lostLate,  grayFill,  grayBdr,  telem.lostAlert ? errRed : okGreen);
-            DrawTelemetryPill(g, hdc, 286, 428, 248, 22, L"Underruns (U)", telem.underruns, grayFill,  grayBdr,  telem.underrunAlert ? errRed : okGreen);
+            DrawTelemetryPill(g, hdc,  26, 444, 246, 22, L"Lost / Late",   telem.lostLate,  grayFill,  grayBdr,  telem.lostAlert ? errRed : okGreen);
+            DrawTelemetryPill(g, hdc, 286, 444, 248, 22, L"Underruns (U)", telem.underruns, grayFill,  grayBdr,  telem.underrunAlert ? errRed : okGreen);
 
-            DrawTelemetryPill(g, hdc,  26, 454, 246, 22, L"Overruns (O)",  telem.overruns,  grayFill,  grayBdr,  telem.overrunAlert ? errRed : okGreen);
-            DrawTelemetryPill(g, hdc, 286, 454, 248, 22, L"Source Rate",   telem.rate,      grayFill,  grayBdr,  darkTxt);
+            DrawTelemetryPill(g, hdc,  26, 470, 246, 22, L"Overruns (O)",  telem.overruns,  grayFill,  grayBdr,  telem.overrunAlert ? errRed : okGreen);
+            DrawTelemetryPill(g, hdc, 286, 470, 248, 22, L"Source Rate",   telem.rate,      grayFill,  grayBdr,  darkTxt);
         } else if (activeTab == 1) {
-            DrawSectionCard(g, hdc, 14, 108, 532,  68, L"ENABLE BUILT-IN 2.1 DSP");
-            DrawSectionCard(g, hdc, 14, 184, 532, 102, L"CROSSOVER, GAIN & ALIGNMENT");
-            DrawSectionCard(g, hdc, 14, 294, 532,  62, L"LR HIGH-SHELF");
-            DrawSectionCard(g, hdc, 14, 364, 532, 124, L"EAPO / REW CALIBRATION EQ FILES");
+            DrawSectionCard(g, hdc, 14, 124, 532,  68, L"ENABLE BUILT-IN 2.1 DSP");
+            DrawSectionCard(g, hdc, 14, 200, 532, 102, L"CROSSOVER, GAIN & ALIGNMENT");
+            DrawSectionCard(g, hdc, 14, 310, 532,  62, L"LR HIGH-SHELF");
+            DrawSectionCard(g, hdc, 14, 380, 532, 124, L"EAPO / REW CALIBRATION EQ FILES");
         } else if (activeTab == 2) {
-            DrawSectionCard(g, hdc, 14, 108, 532, 380, L"WINDOWS AUTO-START & SESSION LOG");
+            DrawSectionCard(g, hdc, 14, 124, 532, 380, L"WINDOWS AUTO-START & SESSION LOG");
         }
 
-        // 5. Bottom Status Tip Bar (y: 540..566)
+        // 5. Bottom Status Tip Bar (y: 556..584)
         {
             Gdiplus::SolidBrush sbBr(Gdiplus::Color(255, 232, 237, 241));
-            g.FillRectangle(&sbBr, 0, S(540), cw, ch - S(540));
+            g.FillRectangle(&sbBr, 0, S(556), cw, ch - S(556));
             Gdiplus::Pen topPen(Gdiplus::Color(255, 206, 214, 222), 1.0f);
-            g.DrawLine(&topPen, 0, S(540), cw, S(540));
+            g.DrawLine(&topPen, 0, S(556), cw, S(556));
 
-            RECT tipRc{ S(14), S(541), cw - S(14), ch };
+            RECT tipRc{ S(14), S(557), cw - S(14), ch };
             HGDIOBJ oldF = SelectObject(hdc, hFont);
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, RGB(44, 54, 64));
@@ -2765,7 +2947,7 @@ struct GuiApp {
         if (!running) btPlayingUi = false;
         InvalidateRect(Ctrl(IDC_BTN_START_STOP), nullptr, FALSE);
         EnableWindow(Ctrl(IDC_BTN_RELOAD_DSP), running);
-        RECT hdrRc{ 0, 0, S(560), S(60) };
+        RECT hdrRc{ 0, 0, S(560), S(76) };
         InvalidateRect(hwnd, &hdrRc, FALSE);
 
         UpdateSourceControlStates();
@@ -2779,11 +2961,91 @@ struct GuiApp {
         }
     }
 
+    int MeasureNowPlayingOverflowPx() const {
+        if (!hwnd) return 0;
+        HDC hdc = GetDC(hwnd);
+        HGDIOBJ oldF = SelectObject(hdc, hFont);
+        SIZE sz{};
+        GetTextExtentPoint32W(hdc, nowPlayingText.c_str(), static_cast<int>(nowPlayingText.size()), &sz);
+        SelectObject(hdc, oldF);
+        ReleaseDC(hwnd, hdc);
+        int viewW = S(322);
+        return (sz.cx > viewW) ? (sz.cx - viewW + S(8)) : 0;
+    }
+
+    void SetNowPlayingText(const std::wstring& txt) {
+        if (txt == nowPlayingText) return;
+        nowPlayingText = txt;
+        marqueeOffsetPx = 0;
+        marqueeDir = 1;
+        marqueePauseTicks = 35;
+
+        int overflow = MeasureNowPlayingOverflowPx();
+        if (overflow > 0 && !marqueeActive) {
+            marqueeActive = true;
+            SetTimer(hwnd, IDT_MARQUEE, 40, nullptr);
+        } else if (overflow <= 0 && marqueeActive) {
+            marqueeActive = false;
+            KillTimer(hwnd, IDT_MARQUEE);
+        }
+
+        if (activeTab == 0) {
+            RECT rc{ S(196), S(295), S(534), S(319) };
+            InvalidateRect(hwnd, &rc, FALSE);
+        }
+    }
+
+    void TickNowPlayingMarquee() {
+        if (activeTab != 0 || !IsWindowVisible(hwnd)) return;
+        int overflow = MeasureNowPlayingOverflowPx();
+        if (overflow <= 0) {
+            marqueeOffsetPx = 0;
+            if (marqueeActive) {
+                marqueeActive = false;
+                KillTimer(hwnd, IDT_MARQUEE);
+            }
+            return;
+        }
+
+        if (marqueePauseTicks > 0) {
+            --marqueePauseTicks;
+            return;
+        }
+
+        marqueeOffsetPx += marqueeDir * std::max(1, S(1));
+        if (marqueeOffsetPx >= overflow) {
+            marqueeOffsetPx = overflow;
+            marqueeDir = -1;
+            marqueePauseTicks = 35;
+        } else if (marqueeOffsetPx <= 0) {
+            marqueeOffsetPx = 0;
+            marqueeDir = 1;
+            marqueePauseTicks = 35;
+        }
+
+        RECT rc{ S(196), S(295), S(534), S(319) };
+        InvalidateRect(hwnd, &rc, FALSE);
+    }
+
+    static std::wstring FormatCompactCodec(const std::wstring& raw) {
+        if (raw.empty()) return L"Idle";
+        // Strip redundant "| 48000 Hz" / "| 44100 Hz" since Source Rate has its own pill
+        std::wstring out = raw;
+        const wchar_t* patterns[] = { L" | 48000 Hz", L" | 44100 Hz", L" | 96000 Hz", L" | 88200 Hz" };
+        for (const wchar_t* pat : patterns) {
+            size_t p = out.find(pat);
+            if (p != std::wstring::npos) {
+                out.erase(p, wcslen(pat));
+            }
+        }
+        return out;
+    }
+
     void ApplyTelemetry(const TelemetryPillData& next) {
         if (next != telem) {
             telem = next;
             if (activeTab == 0) {
-                RECT rc{ S(14), S(320), S(546), S(488) };
+                RECT rc{ S(14), S(336), S(546), S(504) };
                 InvalidateRect(hwnd, &rc, FALSE);
             }
         }
@@ -2794,8 +3056,7 @@ struct GuiApp {
         TelemetryPillData next;
 
         if (!engine.IsRunning()) {
-            std::wstring track = (uiSrc == InputSource::BluetoothA2dp) ? L"(Not connected)" : L"(Bluetooth A2DP inactive)";
-            if (GetEditText(IDC_ED_BT_TRACK) != track) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), track.c_str());
+            SetNowPlayingText(uiSrc == InputSource::BluetoothA2dp ? L"(Not connected)" : L"(Bluetooth A2DP inactive)");
             next.state = L"Stopped";
             next.codec = uiSrc == InputSource::WifiUdp ? L"PCM 16-bit (UDP)" : (uiSrc == InputSource::BluetoothA2dp ? L"LDAC / aptX HD" : L"WASAPI Line-In");
             ApplyTelemetry(next);
@@ -2821,7 +3082,7 @@ struct GuiApp {
             std::wstring trackText = t.nowPlaying.empty()
                 ? (t.peerAddr.empty() ? L"Waiting for phone..." : L"Connected (" + t.peerAddr + L")")
                 : t.nowPlaying;
-            if (GetEditText(IDC_ED_BT_TRACK) != trackText) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), trackText.c_str());
+            SetNowPlayingText(trackText);
 
             if (trayAdded && !t.nowPlaying.empty()) {
                 nid.uFlags = NIF_TIP;
@@ -2837,7 +3098,7 @@ struct GuiApp {
 
             next.state         = stateStr;
             next.stateActive   = (t.state == BtTelemetry::State::Streaming || t.state == BtTelemetry::State::Connected);
-            next.codec         = t.codecInfo.empty() ? L"Idle" : t.codecInfo;
+            next.codec         = FormatCompactCodec(t.codecInfo);
             next.codecActive   = !t.codecInfo.empty();
             next.bufFill       = bufOss.str();
             next.drift         = driftOss.str();
@@ -2854,8 +3115,7 @@ struct GuiApp {
             return;
         }
 
-        const wchar_t* nonBtTrack = L"(Available in Bluetooth A2DP mode)";
-        if (GetEditText(IDC_ED_BT_TRACK) != nonBtTrack) SetWindowTextW(Ctrl(IDC_ED_BT_TRACK), nonBtTrack);
+        SetNowPlayingText(L"(Available in Bluetooth A2DP mode)");
 
         if (!engine.IsWifiSession()) {
             next.state         = L"Streaming";
@@ -2891,7 +3151,7 @@ struct GuiApp {
 
         next.state         = stateStr;
         next.stateActive   = (t.state == UdpTelemetry::State::Streaming || t.state == UdpTelemetry::State::Silent);
-        next.codec         = t.senderIp.empty() ? L"UDP PCM 48k/16b" : (L"UDP (" + t.senderIp + L")");
+        next.codec         = L"PCM 16-bit (UDP)";
         next.codecActive   = !t.senderIp.empty();
         next.bufFill       = bufOss.str();
         next.drift         = driftOss.str();
@@ -3031,97 +3291,96 @@ struct GuiApp {
         hBrushStatusBar = CreateSolidBrush(RGB(232, 237, 241));
 
         // ====================================================================
-        // TAB 0: Audio & Bridge (inside rounded card y: 108..312)
+        // TAB 0: Audio & Bridge (inside rounded card y: 124..328)
         // ====================================================================
-        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 28, 138, 118, 20, IDC_RAD_SRC_LINEIN, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Wi-Fi (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 166, 138, 96, 20, IDC_RAD_SRC_WIFI, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Bluetooth (LDAC / aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 282, 138, 184, 20, IDC_RAD_SRC_BT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"WASAPI Line-In", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 28, 154, 118, 20, IDC_RAD_SRC_LINEIN, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Wi-Fi (UDP)", BS_AUTORADIOBUTTON | WS_TABSTOP, 166, 154, 96, 20, IDC_RAD_SRC_WIFI, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Bluetooth (LDAC / aptX)", BS_AUTORADIOBUTTON | WS_TABSTOP, 282, 154, 184, 20, IDC_RAD_SRC_BT, 0, nullptr, 0, true);
 
-        CreateCtrl(L"STATIC", L"Capture Device", 0, 28, 168, 94, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 128, 164, 368, 220, IDC_CB_INPUT, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 163, 32, 24, IDC_BTN_REFRESH, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Capture Device", 0, 28, 184, 94, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 128, 180, 368, 220, IDC_CB_INPUT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 179, 32, 24, IDC_BTN_REFRESH, 0, nullptr, 0, true);
 
-        CreateCtrl(L"STATIC", L"Output Device", 0, 28, 196, 94, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 128, 192, 406, 220, IDC_CB_OUTPUT, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Output Device", 0, 28, 212, 94, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 128, 208, 406, 220, IDC_CB_OUTPUT, 0, nullptr, 0, true);
 
-        CreateCtrl(L"BUTTON", L"Exclusive Capture (~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 222, 186, 20, IDC_CHK_EXCL_IN, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_AUTOCHECKBOX | WS_TABSTOP, 226, 222, 260, 20, IDC_CHK_EXCL_OUT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Exclusive Capture (~3 ms)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 238, 186, 20, IDC_CHK_EXCL_IN, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"Exclusive Output (24-bit, bypasses EAPO)", BS_AUTOCHECKBOX | WS_TABSTOP, 226, 238, 260, 20, IDC_CHK_EXCL_OUT, 0, nullptr, 0, true);
 
         // Wireless Bridge Parameters Row
-        CreateCtrl(L"STATIC", L"UDP Port", 0, 28, 252, 54, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 249, 52, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"UDP Port", 0, 28, 268, 54, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"EDIT", L"9090", ES_AUTOHSCROLL | WS_TABSTOP, 84, 265, 52, 22, IDC_ED_UDP_PORT, WS_EX_CLIENTEDGE, nullptr, 0, true);
 
-        CreateCtrl(L"STATIC", L"Buffer (ms)", 0, 146, 252, 64, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 212, 249, 46, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE, nullptr, 0, true);
-        CreateCtrl(L"STATIC", L"(15-80 ms)", 0, 262, 252, 68, 18, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Buffer (ms)", 0, 146, 268, 64, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"EDIT", L"30.0", ES_AUTOHSCROLL | WS_TABSTOP, 212, 265, 46, 22, IDC_ED_WIFI_BUF, WS_EX_CLIENTEDGE, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"(15-80 ms)", 0, 262, 268, 68, 18, IDC_ST_BUF_RANGE, 0, nullptr, 0, true);
 
-        CreateCtrl(L"STATIC", L"Trim (dB)", 0, 338, 252, 54, 18, 0, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 394, 249, 50, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE, nullptr, 0, true);
+        CreateCtrl(L"STATIC", L"Trim (dB)", 0, 338, 268, 54, 18, 0, 0, nullptr, 0, true);
+        CreateCtrl(L"EDIT", L"-14.0", ES_AUTOHSCROLL | WS_TABSTOP, 394, 265, 50, 22, IDC_ED_WIFI_TRIM, WS_EX_CLIENTEDGE, nullptr, 0, true);
 
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 248, 32, 24, IDC_BTN_APPLY_WIFI, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 502, 264, 32, 24, IDC_BTN_APPLY_WIFI, 0, nullptr, 0, true);
 
-        // Bluetooth AVRCP Controls + Now Playing Row
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 28, 279, 50, 24, IDC_BTN_BT_CONNECT, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 84, 279, 32, 24, IDC_BTN_BT_PREV, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 120, 279, 32, 24, IDC_BTN_BT_PLAYPAUSE, 0, nullptr, 0, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 156, 279, 32, 24, IDC_BTN_BT_NEXT, 0, nullptr, 0, true);
-        CreateCtrl(L"EDIT", L"(Bluetooth A2DP inactive)", ES_READONLY | ES_AUTOHSCROLL, 196, 280, 338, 22, IDC_ED_BT_TRACK, WS_EX_CLIENTEDGE, nullptr, 0, true);
-
-        // ====================================================================
-        // TAB 1: 2.1 DSP & EQ (4 rounded cards)
-        // ====================================================================
-        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 134, 260, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
-        CreateCtrl(L"STATIC", L"Maps stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output", 0, 28, 154, 490, 16, 0, 0, hSubFont, 1, true);
-
-        CreateCtrl(L"STATIC", L"Crossover (Hz)", 0, 28, 218, 86, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 215, 60, 22, IDC_ED_XO_HZ, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"Sub Preamp (dB)", 0, 194, 218, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 215, 58, 22, IDC_ED_SUB_PREAMP, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"Master Trim (dB)", 0, 366, 218, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 215, 62, 22, IDC_ED_MASTER_TRIM, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"LR Delay (ms)", 0, 28, 250, 86, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 118, 247, 60, 22, IDC_ED_LR_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"Sub Delay (ms)", 0, 194, 250, 94, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 247, 58, 22, IDC_ED_SUB_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 326, 102, 20, IDC_CHK_LR_HS, 0, nullptr, 1, true);
-        CreateCtrl(L"STATIC", L"Freq (Hz)", 0, 146, 327, 54, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 324, 64, 22, IDC_ED_LR_HS_FREQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
-        CreateCtrl(L"STATIC", L"Gain (dB)", 0, 286, 327, 56, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 324, 60, 22, IDC_ED_LR_HS_GAIN, WS_EX_CLIENTEDGE, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"LR EQ (.txt)", 0, 28, 396, 76, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 393, 354, 22, IDC_ED_LR_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 392, 32, 24, IDC_BTN_BROWSE_LR, 0, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 392, 32, 24, IDC_BTN_CLEAR_LR, 0, nullptr, 1, true);
-
-        CreateCtrl(L"STATIC", L"Sub EQ (.txt)", 0, 28, 428, 76, 18, 0, 0, nullptr, 1, true);
-        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 425, 354, 22, IDC_ED_SUB_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 424, 32, 24, IDC_BTN_BROWSE_SUB, 0, nullptr, 1, true);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 424, 32, 24, IDC_BTN_CLEAR_SUB, 0, nullptr, 1, true);
-
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 456, 32, 24, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
+        // Bluetooth AVRCP Controls Row (Now Playing marquee pill is custom-painted at x=196..534, y=295..319)
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 28, 295, 50, 24, IDC_BTN_BT_CONNECT, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 84, 295, 32, 24, IDC_BTN_BT_PREV, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 120, 295, 32, 24, IDC_BTN_BT_PLAYPAUSE, 0, nullptr, 0, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 156, 295, 32, 24, IDC_BTN_BT_NEXT, 0, nullptr, 0, true);
 
         // ====================================================================
-        // TAB 2: Log & Startup (inside rounded card y: 108..488)
+        // TAB 1: 2.1 DSP & EQ (4 rounded cards, +16 px for taller header)
         // ====================================================================
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 28, 138, 38, 26, IDC_BTN_TASK, 0, nullptr, 2, true);
-        CreateCtrl(L"STATIC", L"Task Scheduler: Checking...", 0, 74, 143, 456, 18, IDC_ST_TASK_STATUS, 0, nullptr, 2, true);
+        CreateCtrl(L"BUTTON", L"Enable Built-in 2.1 DSP (64-bit Double)", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 150, 260, 20, IDC_CHK_DSP_EN, 0, hBoldFont, 1, true);
+        CreateCtrl(L"STATIC", L"Maps stereo -> FL/FR High-Pass + Mono LFE Low-Pass on 5.1 output", 0, 28, 170, 490, 16, 0, 0, hSubFont, 1, true);
+
+        CreateCtrl(L"STATIC", L"Crossover (Hz)", 0, 28, 234, 86, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"80.0", ES_AUTOHSCROLL | WS_TABSTOP, 118, 231, 60, 22, IDC_ED_XO_HZ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"Sub Preamp (dB)", 0, 194, 234, 94, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"1.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 231, 58, 22, IDC_ED_SUB_PREAMP, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"Master Trim (dB)", 0, 366, 234, 94, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 464, 231, 62, 22, IDC_ED_MASTER_TRIM, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"LR Delay (ms)", 0, 28, 266, 86, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"3.75", ES_AUTOHSCROLL | WS_TABSTOP, 118, 263, 60, 22, IDC_ED_LR_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"Sub Delay (ms)", 0, 194, 266, 94, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"0.00", ES_AUTOHSCROLL | WS_TABSTOP, 292, 263, 58, 22, IDC_ED_SUB_DELAY, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"BUTTON", L"LR High-Shelf", BS_AUTOCHECKBOX | WS_TABSTOP, 28, 342, 102, 20, IDC_CHK_LR_HS, 0, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"Freq (Hz)", 0, 146, 343, 54, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"13000", ES_AUTOHSCROLL | WS_TABSTOP, 204, 340, 64, 22, IDC_ED_LR_HS_FREQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateCtrl(L"STATIC", L"Gain (dB)", 0, 286, 343, 56, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"-5.00", ES_AUTOHSCROLL | WS_TABSTOP, 346, 340, 60, 22, IDC_ED_LR_HS_GAIN, WS_EX_CLIENTEDGE, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"LR EQ (.txt)", 0, 28, 412, 76, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 409, 354, 22, IDC_ED_LR_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 408, 32, 24, IDC_BTN_BROWSE_LR, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 408, 32, 24, IDC_BTN_CLEAR_LR, 0, nullptr, 1, true);
+
+        CreateCtrl(L"STATIC", L"Sub EQ (.txt)", 0, 28, 444, 76, 18, 0, 0, nullptr, 1, true);
+        CreateCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 108, 441, 354, 22, IDC_ED_SUB_EQ, WS_EX_CLIENTEDGE, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 440, 32, 24, IDC_BTN_BROWSE_SUB, 0, nullptr, 1, true);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 440, 32, 24, IDC_BTN_CLEAR_SUB, 0, nullptr, 1, true);
+
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 504, 472, 32, 24, IDC_BTN_RELOAD_DSP, 0, nullptr, 1, true);
+
+        // ====================================================================
+        // TAB 2: Log & Startup (inside rounded card y: 124..504)
+        // ====================================================================
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 28, 154, 38, 26, IDC_BTN_TASK, 0, nullptr, 2, true);
+        CreateCtrl(L"STATIC", L"Task Scheduler: Checking...", 0, 74, 159, 456, 18, IDC_ST_TASK_STATUS, 0, nullptr, 2, true);
 
         CreateCtrl(L"EDIT", L"", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                   28, 174, 504, 302, IDC_ED_LOG, WS_EX_CLIENTEDGE, hMonoFont, 2, true);
+                   28, 190, 504, 302, IDC_ED_LOG, WS_EX_CLIENTEDGE, hMonoFont, 2, true);
 
-        // --- Persistent Bottom Icon Action Bar (y: 498..532) ---
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 14, 498, 42, 30, IDC_BTN_START_STOP);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 62, 498, 42, 30, IDC_BTN_SAVE);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 110, 498, 42, 30, IDC_BTN_TRAY);
-        CreateCtrl(L"BUTTON", L"Close to tray", BS_AUTOCHECKBOX | WS_TABSTOP, 166, 503, 108, 20, IDC_CHK_CLOSE_TRAY);
-        CreateCtrl(L"STATIC", L"Cutlat v2.4", SS_RIGHT, 386, 505, 74, 18);
-        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 499, 78, 28, IDC_BTN_CLOSE_APP);
+        // --- Persistent Bottom Icon Action Bar (y: 514..548) ---
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 14, 514, 42, 30, IDC_BTN_START_STOP);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 62, 514, 42, 30, IDC_BTN_SAVE);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 110, 514, 42, 30, IDC_BTN_TRAY);
+        CreateCtrl(L"BUTTON", L"Close to tray", BS_AUTOCHECKBOX | WS_TABSTOP, 166, 519, 108, 20, IDC_CHK_CLOSE_TRAY);
+        CreateCtrl(L"STATIC", L"Cutlat v2.5", SS_RIGHT, 386, 521, 74, 18);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 515, 78, 28, IDC_BTN_CLOSE_APP);
     }
 };
 
@@ -3174,9 +3433,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 int hit = g_app->HitTestTab(mx, my);
                 if (hit != g_app->hoverTab) {
                     g_app->hoverTab = hit;
-                    RECT strip{ 0, g_app->S(60), g_app->S(560), g_app->S(100) };
+                    RECT strip{ 0, g_app->S(76), g_app->S(560), g_app->S(116) };
                     InvalidateRect(hwnd, &strip, FALSE);
                 }
+                g_app->UpdateHoverFromCursor();
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
             }
             break;
         }
@@ -3192,8 +3454,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_SETCURSOR: {
             if (g_app && LOWORD(lParam) == HTCLIENT) {
-                HWND target = reinterpret_cast<HWND>(wParam);
-                g_app->UpdateHoverControl(target);
+                g_app->UpdateHoverFromCursor();
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
             }
@@ -3202,10 +3463,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_MOUSELEAVE:
             if (g_app) {
-                g_app->UpdateHoverControl(nullptr);
+                g_app->ClearHoverState();
                 if (g_app->hoverTab != -1) {
                     g_app->hoverTab = -1;
-                    RECT strip{ 0, g_app->S(60), g_app->S(560), g_app->S(100) };
+                    RECT strip{ 0, g_app->S(76), g_app->S(560), g_app->S(116) };
                     InvalidateRect(hwnd, &strip, FALSE);
                 }
             }
@@ -3230,6 +3491,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_TIMER:
             if (wParam == IDT_TELEMETRY) {
                 g_app->UpdateTelemetryUi();
+            } else if (wParam == IDT_MARQUEE) {
+                g_app->TickNowPlayingMarquee();
             }
             return 0;
 
@@ -3408,6 +3671,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_DESTROY:
             KillTimer(hwnd, IDT_TELEMETRY);
+            KillTimer(hwnd, IDT_MARQUEE);
             if (g_app->hIconRunLg)  DestroyIcon(g_app->hIconRunLg);
             if (g_app->hIconStopLg) DestroyIcon(g_app->hIconStopLg);
             if (g_app->hIconRunSm)  DestroyIcon(g_app->hIconRunSm);
@@ -3670,7 +3934,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ReleaseDC(nullptr, hdc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rc{ 0, 0, MulDiv(560, dpi, 96), MulDiv(568, dpi, 96) };
+    RECT rc{ 0, 0, MulDiv(560, dpi, 96), MulDiv(584, dpi, 96) };
     AdjustWindowRectEx(&rc, style, FALSE, 0);
 
     HWND hwnd = CreateWindowExW(

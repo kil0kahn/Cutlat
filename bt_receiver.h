@@ -44,6 +44,7 @@ struct BtTelemetry {
 class BtReceiver {
 public:
     using LogCallback = std::function<void(const std::wstring&)>;
+    using VolumeCallback = std::function<bool(int vol0to127)>; // return true if applied to hardware endpoint
 
     static constexpr size_t kRingCapacity = 16384; // power of 2 (~341 ms @ 48 kHz)
     static constexpr size_t kRingMask     = kRingCapacity - 1;
@@ -56,7 +57,7 @@ public:
 
     bool Start(const std::wstring& exeDir, double outSampleRate,
                double targetBufferMs, double trimDb, bool autoConnect,
-               LogCallback logCb = nullptr);
+               LogCallback logCb = nullptr, VolumeCallback volCb = nullptr);
     void Stop();
 
     bool IsRunning() const { return m_running.load(std::memory_order_acquire); }
@@ -93,6 +94,7 @@ private:
     std::atomic<bool> m_stopRequested{ false };
     double m_outSampleRate = 48000.0;
     LogCallback m_logCb;
+    VolumeCallback m_volCb;
 
     // Opaque Win32 handles (void* avoids leaking windows.h)
     void* m_hStopEvent  = nullptr;

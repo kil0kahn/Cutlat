@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <objbase.h>
 #include <avrt.h>
 
 #include "bt_receiver.h"
@@ -107,11 +108,12 @@ void BtReceiver::SetTrimDb(double db) {
 
 bool BtReceiver::Start(const std::wstring& exeDir, double outSampleRate,
                        double targetBufferMs, double trimDb, bool autoConnect,
-                       LogCallback logCb) {
+                       LogCallback logCb, VolumeCallback volCb) {
     Stop();
 
     m_outSampleRate = (outSampleRate > 0.0) ? outSampleRate : 48000.0;
     m_logCb = std::move(logCb);
+    m_volCb = std::move(volCb);
     SetTargetBufferMs(targetBufferMs);
     SetTrimDb(trimDb);
 
@@ -379,10 +381,16 @@ void BtReceiver::HandleStatusLine(const std::string& line) {
         } else if (payload.rfind("VOL ", 0) == 0) {
             int vol = std::clamp(std::atoi(payload.substr(4).c_str()), 0, 127);
             int pct = (vol * 100 + 63) / 127;
-            double norm = static_cast<double>(vol) / 127.0;
-            double gain = (vol == 0) ? 0.0 : (norm * norm);
             m_avrcpVolPct.store(pct, std::memory_order_relaxed);
-            m_avrcpTargetGain.store(gain, std::memory_order_relaxed);
+            bool appliedHw = (m_volCb && m_volCb(vol));
+            if (appliedHw) {
+                // Controlled via Windows IAudioEndpointVolume; keep 64-bit DSP at unity (no double attenuation)
+                m_avrcpTargetGain.store(1.0, std::memory_order_relaxed);
+            } else {
+                double norm = static_cast<double>(vol) / 127.0;
+                double gain = (vol == 0) ? 0.0 : (norm * norm);
+                m_avrcpTargetGain.store(gain, std::memory_order_relaxed);
+            }
         } else if (payload.rfind("DISCONNECTED", 0) == 0) {
             m_streamActive.store(false, std::memory_order_relaxed);
             m_isPlaying.store(false, std::memory_order_relaxed);
@@ -407,6 +415,7 @@ void BtReceiver::HandleStatusLine(const std::string& line) {
 }
 
 void BtReceiver::StdoutReadLoop() {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HANDLE hRead = static_cast<HANDLE>(m_hStdoutRead);
     char buf[512];
     std::string pending;
@@ -425,6 +434,7 @@ void BtReceiver::StdoutReadLoop() {
             pending.erase(0, nl + 1);
         }
     }
+    if (SUCCEEDED(hrCom)) CoUninitialize();
 }
 
 void BtReceiver::PushFloatFrames(const float* lr, uint32_t frames) {

@@ -321,9 +321,11 @@ static void avrcp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t 
             if (status == ERROR_CODE_SUCCESS) {
                 g_avrcp_cid = avrcp_subevent_connection_established_get_avrcp_cid(packet);
                 avrcp_target_support_event(g_avrcp_cid, AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED);
+                avrcp_target_volume_changed(g_avrcp_cid, 100);
                 avrcp_controller_enable_notification(g_avrcp_cid, AVRCP_NOTIFICATION_EVENT_PLAYBACK_STATUS_CHANGED);
                 avrcp_controller_enable_notification(g_avrcp_cid, AVRCP_NOTIFICATION_EVENT_TRACK_CHANGED);
                 avrcp_controller_get_now_playing_info(g_avrcp_cid);
+                printf("AVRCP connected (cid=0x%04x, Absolute Volume enabled)\n", g_avrcp_cid);
             }
             break;
         }
