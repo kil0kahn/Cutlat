@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -93,7 +96,6 @@ class MainActivity : Activity() {
     private val cHdrB = 0xFF263B20.toInt()
     private val cStatusBar get() = if (dark) 0xFF262E36.toInt() else 0xFFE8EDF1.toInt()
 
-    private lateinit var statusPill: TextView
 
     private fun rounded(fill: Int, stroke: Int, radiusDp: Float, dp: Float): GradientDrawable {
         return GradientDrawable().apply {
@@ -226,32 +228,16 @@ class MainActivity : Activity() {
             setPadding(0, (2 * dp).toInt(), 0, 0)
         })
         header.addView(titleCol)
-        statusPill = TextView(this).apply {
-            text = "STOPPED"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
-            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-            background = rounded(cGreen, 0xFF92D420.toInt(), 6f, dp)
-        }
-        header.addView(TextView(this).apply {
-            text = if (dark) "\u2600" else "\u263E"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
+        header.addView(ThemeIconView(this, dark, dp).apply {
             contentDescription = if (dark) "Switch to light mode" else "Switch to dark mode"
-            background = rounded(0x22FFFFFF, 0x44FFFFFF, 6f, dp)
+            background = rounded(0x22FFFFFF, 0x44FFFFFF, 8f, dp)
+            isClickable = true
             setOnClickListener {
                 prefs.edit().putBoolean(KEY_DARK_MODE, !dark).apply()
                 recreate()
             }
-            layoutParams = LinearLayout.LayoutParams((36 * dp).toInt(), (34 * dp).toInt()).apply {
-                marginEnd = (8 * dp).toInt()
-            }
-        })
-        header.addView(statusPill)
-        outer.addView(header)
+            layoutParams = LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt())
+        })        outer.addView(header)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -549,7 +535,6 @@ class MainActivity : Activity() {
         val active = AudioStreamService.isStreaming.get()
         toggleButton.text = if (active) "Stop Streaming" else "Start Streaming"
         toggleButton.background = rounded(if (active) cRed else cGreen, if (active) 0xFFE0584A.toInt() else 0xFF92D420.toInt(), 6f, resources.displayMetrics.density)
-        statusPill.text = if (active) "STREAMING" else "STOPPED"
         val fieldAlpha = if (active) 0.55f else 1f
         ipInput.alpha = fieldAlpha; portInput.alpha = fieldAlpha; pktSpinner.alpha = fieldAlpha
         autoStopCheck.alpha = fieldAlpha
@@ -569,5 +554,40 @@ class MainActivity : Activity() {
         }
         detailView.text = "Rate: $pps pkt/s  |  Frame: $msStr ms  |  $powerMode"
         updateVolumeUi()
+    }
+}
+
+/** Vector sun / crescent-moon icon for the header theme toggle. Shows the mode you will switch TO. */
+private class ThemeIconView(ctx: Context, private val isDark: Boolean, private val dpv: Float) : View(ctx) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFFFFF.toInt() }
+
+    override fun onDraw(c: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(width, height) * 0.19f
+        if (isDark) {
+            // Sun: solid disc with 8 rounded rays
+            p.style = Paint.Style.FILL
+            c.drawCircle(cx, cy, r, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 1.8f * dpv
+            p.strokeCap = Paint.Cap.ROUND
+            for (i in 0 until 8) {
+                val a = i * Math.PI / 4.0
+                val dx = Math.cos(a).toFloat()
+                val dy = Math.sin(a).toFloat()
+                c.drawLine(cx + dx * r * 1.55f, cy + dy * r * 1.55f, cx + dx * r * 2.15f, cy + dy * r * 2.15f, p)
+            }
+        } else {
+            // Crescent moon (disc minus offset disc) with two small stars
+            val moon = Path().apply { addCircle(cx - r * 0.1f, cy + r * 0.1f, r * 1.7f, Path.Direction.CW) }
+            val cut = Path().apply { addCircle(cx + r * 0.85f, cy - r * 0.55f, r * 1.5f, Path.Direction.CW) }
+            val crescent = Path()
+            crescent.op(moon, cut, Path.Op.DIFFERENCE)
+            p.style = Paint.Style.FILL
+            c.drawPath(crescent, p)
+            c.drawCircle(cx + r * 1.2f, cy - r * 1.35f, r * 0.17f, p)
+            c.drawCircle(cx + r * 1.85f, cy - r * 0.35f, r * 0.12f, p)
+        }
     }
 }
