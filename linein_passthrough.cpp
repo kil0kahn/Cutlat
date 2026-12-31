@@ -20,6 +20,8 @@
 #include <algorithm>
 namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
+#include <uxtheme.h>
+#include <dwmapi.h>
 
 #include "udp_receiver.h"
 #include "bt_receiver.h"
@@ -54,6 +56,66 @@ namespace Gdiplus { using std::min; using std::max; }
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "dwmapi.lib")
+
+// ============================================================================
+// Dark-mode palette mapping (light palette -> dark equivalent, text stays readable)
+// ============================================================================
+static bool g_dark = false;
+
+static void DarkMapRgb(int& r, int& g, int& b) {
+    struct Fix { int r, g, b, nr, ng, nb; };
+    static const Fix fixed[] = {
+        { 244, 246, 248,  20,  24,  28 },   // window body
+        { 255, 255, 255,  31,  37,  43 },   // card / edit surface
+        { 232, 237, 241,  38,  46,  54 },   // tab strip / status bar
+        { 242, 245, 248,  26,  31,  36 },   // disabled edit
+        { 118, 185,   0, 118, 185,   0 },   // brand accent stays identical
+    };
+    for (const auto& f : fixed) {
+        if (r == f.r && g == f.g && b == f.b) { r = f.nr; g = f.ng; b = f.nb; return; }
+    }
+    float rf = r / 255.0f, gf = g / 255.0f, bf = b / 255.0f;
+    float mx = std::max(rf, std::max(gf, bf)), mn = std::min(rf, std::min(gf, bf));
+    float L = (mx + mn) * 0.5f, d = mx - mn, H = 0.0f, S = 0.0f;
+    if (d > 1e-6f) {
+        S = d / (1.0f - std::fabs(2.0f * L - 1.0f));
+        if (mx == rf)      H = std::fmod((gf - bf) / d, 6.0f);
+        else if (mx == gf) H = (bf - rf) / d + 2.0f;
+        else               H = (rf - gf) / d + 4.0f;
+        if (H < 0) H += 6.0f;
+    }
+    float Ln;
+    if (S < 0.25f) { Ln = 0.10f + 0.80f * (1.0f - L); S = std::min(S, 0.15f); }   // neutrals: invert
+    else if (L < 0.5f) Ln = 0.58f + (0.5f - L) * 0.30f;                           // saturated text/glyph: lighten
+    else Ln = 0.08f + (1.0f - L) * 0.55f;                                         // saturated light tint: darken
+    float C = (1.0f - std::fabs(2.0f * Ln - 1.0f)) * S;
+    float X = C * (1.0f - std::fabs(std::fmod(H, 2.0f) - 1.0f));
+    float m = Ln - C * 0.5f, r1 = 0, g1 = 0, b1 = 0;
+    int hi = static_cast<int>(H);
+    switch (hi) {
+        case 0: r1 = C; g1 = X; break;
+        case 1: r1 = X; g1 = C; break;
+        case 2: g1 = C; b1 = X; break;
+        case 3: g1 = X; b1 = C; break;
+        case 4: r1 = X; b1 = C; break;
+        default: r1 = C; b1 = X; break;
+    }
+    r = std::clamp(static_cast<int>(std::lround((r1 + m) * 255.0f)), 0, 255);
+    g = std::clamp(static_cast<int>(std::lround((g1 + m) * 255.0f)), 0, 255);
+    b = std::clamp(static_cast<int>(std::lround((b1 + m) * 255.0f)), 0, 255);
+}
+
+static COLORREF TR(int r, int g, int b) {
+    if (g_dark) DarkMapRgb(r, g, b);
+    return RGB(r, g, b);
+}
+
+static Gdiplus::Color TC(int r, int g, int b) {
+    if (g_dark) DarkMapRgb(r, g, b);
+    return Gdiplus::Color(255, static_cast<BYTE>(r), static_cast<BYTE>(g), static_cast<BYTE>(b));
+}
 #endif
 
 static constexpr double kPi = 3.14159265358979323846;
@@ -145,6 +207,7 @@ enum CtrlId {
     IDC_BTN_SAVE,
     IDC_BTN_TRAY,
     IDC_BTN_CLOSE_APP,
+    IDC_BTN_THEME,
     IDC_BTN_TASK,
     IDC_CHK_CLOSE_TRAY,
     IDC_ST_TASK_STATUS,
@@ -293,6 +356,7 @@ struct AppConfig {
     std::wstring subEqFile;
 
     bool closeToTray        = true;
+    bool darkMode           = false;
 };
 
 static std::wstring ReadIniStr(const wchar_t* sec, const wchar_t* key, const std::wstring& defVal, const std::wstring& ini) {
@@ -350,6 +414,7 @@ void LoadConfigIni(AppConfig& cfg) {
     cfg.subEqFile     = ReadIniStr(L"DSP", L"SubEqFile", cfg.subEqFile, ini);
 
     cfg.closeToTray   = ReadIniBool(L"UI", L"CloseToTray", cfg.closeToTray, ini);
+    cfg.darkMode      = ReadIniBool(L"UI", L"DarkMode", cfg.darkMode, ini);
 }
 
 void SaveConfigIni(const AppConfig& cfg) {
@@ -385,6 +450,7 @@ void SaveConfigIni(const AppConfig& cfg) {
     WritePrivateProfileStringW(L"DSP", L"SubEqFile",    cfg.subEqFile.c_str(), ini.c_str());
 
     WritePrivateProfileStringW(L"UI",  L"CloseToTray",  cfg.closeToTray ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"UI",  L"DarkMode",     cfg.darkMode ? L"1" : L"0", ini.c_str());
 }
 
 // ============================================================================
@@ -2051,6 +2117,7 @@ struct GuiApp {
             case IDC_BTN_SAVE:
             case IDC_BTN_TRAY:
             case IDC_BTN_CLOSE_APP:
+            case IDC_BTN_THEME:
             case IDC_BTN_REFRESH:
             case IDC_BTN_APPLY_WIFI:
             case IDC_BTN_BT_CONNECT:
@@ -2127,6 +2194,8 @@ struct GuiApp {
                                                                  : L"Start: Launch audio bridge with the selected input source and output DAC.";
             case IDC_BTN_SAVE:         return L"Save Settings: Write all current audio, wireless, and DSP settings to INI.";
             case IDC_BTN_TRAY:         return L"Hide to Tray: Minimize window to the Windows system tray (audio keeps running).";
+            case IDC_BTN_THEME:        return g_dark ? L"Light Mode: Switch the interface to the light theme."
+                                                     : L"Dark Mode: Switch the interface to the dark theme.";
             case IDC_BTN_CLOSE_APP:    return L"Close: Hide to tray if running (with Close to tray enabled) or exit Cutlat.";
             case IDC_CHK_CLOSE_TRAY:   return L"Close to Tray: Clicking Close hides to tray while running instead of exiting.";
             case IDC_ED_LOG:           return L"Session Log: Live diagnostic output from WASAPI, Wi-Fi UDP, and Bluetooth A2DP.";
@@ -2230,8 +2299,8 @@ struct GuiApp {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
         Gdiplus::Color parentBg = IsCardChild(dis->hwndItem)
-            ? Gdiplus::Color(255, 255, 255, 255)
-            : Gdiplus::Color(255, 244, 246, 248);
+            ? TC(255, 255, 255)
+            : TC(244, 246, 248);
         Gdiplus::SolidBrush parentBr(parentBg);
         g.FillRectangle(&parentBr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 
@@ -2239,12 +2308,12 @@ struct GuiApp {
         float bx = static_cast<float>(rc.left + S(1));
         float by = (rc.top + rc.bottom - boxSz) * 0.5f;
 
-        Gdiplus::Color greenFill = disabled ? Gdiplus::Color(255, 168, 198, 132) : Gdiplus::Color(255, 118, 185, 0);
-        Gdiplus::Color unchkBdr  = disabled ? Gdiplus::Color(255, 198, 204, 210)
-                                 : (hovered ? Gdiplus::Color(255, 118, 185, 0) : Gdiplus::Color(255, 152, 164, 176));
+        Gdiplus::Color greenFill = disabled ? TC(168, 198, 132) : TC(118, 185, 0);
+        Gdiplus::Color unchkBdr  = disabled ? TC(198, 204, 210)
+                                 : (hovered ? TC(118, 185, 0) : TC(152, 164, 176));
 
         if (isRadio) {
-            Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 255, 255, 255));
+            Gdiplus::SolidBrush whiteBr(TC(255, 255, 255));
             g.FillEllipse(&whiteBr, bx, by, boxSz, boxSz);
             Gdiplus::Pen ringPen(checked ? greenFill : unchkBdr, checked ? 1.8f : 1.3f);
             g.DrawEllipse(&ringPen, bx + 0.5f, by + 0.5f, boxSz - 1.0f, boxSz - 1.0f);
@@ -2272,7 +2341,7 @@ struct GuiApp {
             } else {
                 FillAndStrokeRoundRect(g, bx + 0.5f, by + 0.5f, boxSz - 1.0f, boxSz - 1.0f,
                                        static_cast<Gdiplus::REAL>(S(3)),
-                                       Gdiplus::Color(255, 255, 255, 255), unchkBdr, 1.3f);
+                                       TC(255, 255, 255), unchkBdr, 1.3f);
             }
         }
 
@@ -2282,7 +2351,7 @@ struct GuiApp {
         HFONT useF = (id == IDC_CHK_DSP_EN) ? hBoldFont : hFont;
         HGDIOBJ oldF = SelectObject(hdc, useF);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, disabled ? RGB(144, 152, 160) : RGB(28, 36, 44));
+        SetTextColor(hdc, disabled ? TR(144, 152, 160) : TR(28, 36, 44));
         DrawTextW(hdc, label, -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, oldF);
     }
@@ -2308,85 +2377,86 @@ struct GuiApp {
 
         // Paint parent background behind rounded corners
         Gdiplus::Color parentBg = IsCardChild(dis->hwndItem)
-            ? Gdiplus::Color(255, 255, 255, 255)
-            : Gdiplus::Color(255, 244, 246, 248);
+            ? TC(255, 255, 255)
+            : TC(244, 246, 248);
         Gdiplus::SolidBrush parentBr(parentBg);
         g.FillRectangle(&parentBr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 
         // Button theme colors (matching mockups)
-        Gdiplus::Color fillCol(255, 255, 255, 255);
-        Gdiplus::Color borderCol(255, 198, 206, 214);
-        COLORREF glyphColor = RGB(78, 130, 0);
+        Gdiplus::Color fillCol = TC(255, 255, 255);
+        Gdiplus::Color borderCol = TC(198, 206, 214);
+        COLORREF glyphColor = TR(78, 130, 0);
 
         switch (id) {
             case IDC_BTN_START_STOP:
                 if (engine.IsRunning()) {
-                    glyphColor = RGB(196, 43, 28);
-                    fillCol   = Gdiplus::Color(255, 253, 240, 238);
-                    borderCol = Gdiplus::Color(255, 224, 150, 140);
+                    glyphColor = TR(196, 43, 28);
+                    fillCol   = TC(253, 240, 238);
+                    borderCol = TC(224, 150, 140);
                 } else {
-                    glyphColor = RGB(78, 130, 0);
-                    fillCol   = Gdiplus::Color(255, 244, 250, 236);
-                    borderCol = Gdiplus::Color(255, 162, 201, 108);
+                    glyphColor = TR(78, 130, 0);
+                    fillCol   = TC(244, 250, 236);
+                    borderCol = TC(162, 201, 108);
                 }
                 break;
             case IDC_BTN_SAVE:
             case IDC_BTN_TRAY:
-                glyphColor = RGB(78, 130, 0);
-                fillCol   = Gdiplus::Color(255, 246, 250, 240);
-                borderCol = Gdiplus::Color(255, 174, 206, 128);
+            case IDC_BTN_THEME:
+                glyphColor = TR(78, 130, 0);
+                fillCol   = TC(246, 250, 240);
+                borderCol = TC(174, 206, 128);
                 break;
             case IDC_BTN_CLOSE_APP:
-                glyphColor = RGB(36, 44, 52);
-                fillCol   = Gdiplus::Color(255, 255, 255, 255);
-                borderCol = Gdiplus::Color(255, 196, 204, 212);
+                glyphColor = TR(36, 44, 52);
+                fillCol   = TC(255, 255, 255);
+                borderCol = TC(196, 204, 212);
                 break;
             case IDC_BTN_REFRESH:
-                glyphColor = RGB(68, 114, 14);
+                glyphColor = TR(68, 114, 14);
                 break;
             case IDC_BTN_APPLY_WIFI:
             case IDC_BTN_RELOAD_DSP:
-                glyphColor = RGB(78, 130, 0);
-                fillCol   = Gdiplus::Color(255, 242, 249, 232);
-                borderCol = Gdiplus::Color(255, 162, 201, 108);
+                glyphColor = TR(78, 130, 0);
+                fillCol   = TC(242, 249, 232);
+                borderCol = TC(162, 201, 108);
                 break;
             case IDC_BTN_BT_CONNECT:
             case IDC_BTN_BT_PREV:
             case IDC_BTN_BT_PLAYPAUSE:
             case IDC_BTN_BT_NEXT:
-                glyphColor = RGB(60, 98, 16);
+                glyphColor = TR(60, 98, 16);
                 break;
             case IDC_BTN_BROWSE_LR:
             case IDC_BTN_BROWSE_SUB:
-                glyphColor = RGB(92, 140, 20);
-                fillCol   = Gdiplus::Color(255, 242, 249, 232);
-                borderCol = Gdiplus::Color(255, 168, 202, 120);
+                glyphColor = TR(92, 140, 20);
+                fillCol   = TC(242, 249, 232);
+                borderCol = TC(168, 202, 120);
                 break;
             case IDC_BTN_CLEAR_LR:
             case IDC_BTN_CLEAR_SUB:
-                glyphColor = RGB(196, 77, 41);
-                fillCol   = Gdiplus::Color(255, 253, 240, 235);
-                borderCol = Gdiplus::Color(255, 228, 160, 136);
+                glyphColor = TR(196, 77, 41);
+                fillCol   = TC(253, 240, 235);
+                borderCol = TC(228, 160, 136);
                 break;
             case IDC_BTN_TASK:
-                glyphColor = taskInstalled ? RGB(196, 43, 28) : RGB(78, 130, 0);
-                fillCol   = Gdiplus::Color(255, 255, 255, 255);
-                borderCol = Gdiplus::Color(255, 186, 198, 208);
+                glyphColor = taskInstalled ? TR(196, 43, 28) : TR(78, 130, 0);
+                fillCol   = TC(255, 255, 255);
+                borderCol = TC(186, 198, 208);
                 break;
             default:
                 break;
         }
 
         if (disabled) {
-            fillCol    = Gdiplus::Color(255, 243, 245, 247);
-            borderCol  = Gdiplus::Color(255, 214, 220, 226);
-            glyphColor = RGB(166, 174, 182);
+            fillCol    = TC(243, 245, 247);
+            borderCol  = TC(214, 220, 226);
+            glyphColor = TR(166, 174, 182);
         } else if (pressed) {
-            fillCol    = Gdiplus::Color(255, 226, 240, 206);
-            borderCol  = Gdiplus::Color(255, 102, 160, 0);
+            fillCol    = TC(226, 240, 206);
+            borderCol  = TC(102, 160, 0);
         } else if (hovered) {
-            fillCol    = Gdiplus::Color(255, 236, 246, 222);
-            borderCol  = Gdiplus::Color(255, 118, 185, 0);
+            fillCol    = TC(236, 246, 222);
+            borderCol  = TC(118, 185, 0);
         }
 
         FillAndStrokeRoundRect(g,
@@ -2565,6 +2635,24 @@ struct GuiApp {
                 g.DrawRectangle(&icPen, cx - tw * 0.45f, cy - th * 0.35f, tw * 0.9f, th * 0.85f);
                 g.DrawLine(&icPen, cx - tw * 0.2f, cy - th * 0.55f, cx + tw * 0.2f, cy - th * 0.55f);
             }
+        } else if (id == IDC_BTN_THEME) {
+            if (g_dark) {
+                // Sun (click for light mode)
+                float r = static_cast<float>(S(3)) + 1.2f;
+                g.FillEllipse(&icBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
+                for (int k = 0; k < 8; ++k) {
+                    float a = k * 0.78539816f;
+                    float c0 = std::cos(a), s0 = std::sin(a);
+                    g.DrawLine(&icPen, cx + c0 * (r + 2.2f), cy + s0 * (r + 2.2f),
+                                       cx + c0 * (r + 4.6f), cy + s0 * (r + 4.6f));
+                }
+            } else {
+                // Crescent moon (click for dark mode)
+                float r = static_cast<float>(S(6));
+                g.FillEllipse(&icBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
+                Gdiplus::SolidBrush cutBr(fillCol);
+                g.FillEllipse(&cutBr, cx - r + r * 0.7f, cy - r - r * 0.25f, r * 1.75f, r * 1.75f);
+            }
         } else if (id == IDC_BTN_CLOSE_APP) {
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, glyphColor);
@@ -2580,7 +2668,7 @@ struct GuiApp {
         RECT lblRc{ S(x), S(y), S(x + 92), S(y + h) };
         HGDIOBJ oldF = SelectObject(hdc, hFont);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(34, 42, 50));
+        SetTextColor(hdc, TR(34, 42, 50));
         DrawTextW(hdc, label.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         int px = x + 94;
@@ -2607,19 +2695,19 @@ struct GuiApp {
             static_cast<Gdiplus::REAL>(S(w)) - 1.0f,
             static_cast<Gdiplus::REAL>(S(h)) - 1.0f,
             static_cast<Gdiplus::REAL>(S(6)),
-            Gdiplus::Color(255, 255, 255, 255),
-            Gdiplus::Color(255, 212, 220, 228),
+            TC(255, 255, 255),
+            TC(212, 220, 228),
             1.0f);
 
         if (title && title[0]) {
             // Vertical #76B900 green accent bar + bold title (exact mockup style)
-            Gdiplus::SolidBrush barBr(Gdiplus::Color(255, 118, 185, 0));
+            Gdiplus::SolidBrush barBr(TC(118, 185, 0));
             g.FillRectangle(&barBr, S(x + 12), S(y + 10), S(3), S(14));
 
             RECT trc{ S(x + 21), S(y + 8), S(x + w - 12), S(y + 26) };
             HGDIOBJ oldF = SelectObject(hdc, hBoldFont);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(24, 32, 40));
+            SetTextColor(hdc, TR(24, 32, 40));
             DrawTextW(hdc, title, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
@@ -2642,7 +2730,7 @@ struct GuiApp {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
         // 1. Soft off-white body background (#F4F6F8)
-        Gdiplus::SolidBrush bodyBr(Gdiplus::Color(255, 244, 246, 248));
+        Gdiplus::SolidBrush bodyBr(TC(244, 246, 248));
         g.FillRectangle(&bodyBr, 0, 0, cw, ch);
 
         // 2. Taller Dark Forest-Olive Header Banner (y: 0..76)
@@ -2702,10 +2790,10 @@ struct GuiApp {
 
         // 3. Custom Rounded Tab Strip (y: 76..114) with clean clipping
         {
-            Gdiplus::SolidBrush stripBr(Gdiplus::Color(255, 232, 237, 241));
+            Gdiplus::SolidBrush stripBr(TC(232, 237, 241));
             g.FillRectangle(&stripBr, 0, S(76), cw, S(38));
 
-            Gdiplus::Pen linePen(Gdiplus::Color(255, 206, 214, 222), 1.0f);
+            Gdiplus::Pen linePen(TC(206, 214, 222), 1.0f);
             g.DrawLine(&linePen, 0, S(114), cw, S(114));
 
             const wchar_t* tabLabels[3] = { L"Audio & Bridge", L"2.1 DSP & EQ", L"Log & Startup" };
@@ -2716,11 +2804,11 @@ struct GuiApp {
                 bool isHover  = (i == hoverTab && !isActive);
 
                 Gdiplus::Color tFill = isActive
-                    ? Gdiplus::Color(255, 244, 246, 248)
-                    : (isHover ? Gdiplus::Color(255, 238, 242, 246) : Gdiplus::Color(255, 226, 232, 237));
+                    ? TC(244, 246, 248)
+                    : (isHover ? TC(238, 242, 246) : TC(226, 232, 237));
                 Gdiplus::Color tBorder = isActive
-                    ? Gdiplus::Color(255, 202, 210, 218)
-                    : Gdiplus::Color(255, 210, 218, 225);
+                    ? TC(202, 210, 218)
+                    : TC(210, 218, 225);
 
                 g.SetClip(Gdiplus::Rect(tr.left, tr.top, tr.right - tr.left, (isActive ? S(115) : S(114)) - tr.top));
                 FillAndStrokeRoundRect(g,
@@ -2733,14 +2821,14 @@ struct GuiApp {
                 g.ResetClip();
 
                 if (isActive) {
-                    Gdiplus::SolidBrush mergeBr(Gdiplus::Color(255, 244, 246, 248));
+                    Gdiplus::SolidBrush mergeBr(TC(244, 246, 248));
                     g.FillRectangle(&mergeBr, tr.left + 1, S(113), (tr.right - tr.left) - 2, S(3));
-                    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 118, 185, 0));
+                    Gdiplus::SolidBrush topBarBr(TC(118, 185, 0));
                     g.FillRectangle(&topBarBr, tr.left + S(5), tr.top, (tr.right - tr.left) - S(10), S(3));
                 }
 
                 SetBkMode(hdc, TRANSPARENT);
-                COLORREF col = isActive ? RGB(78, 130, 0) : RGB(56, 66, 76);
+                COLORREF col = isActive ? TR(78, 130, 0) : TR(56, 66, 76);
                 SetTextColor(hdc, col);
                 Gdiplus::Color vCol(255, GetRValue(col), GetGValue(col), GetBValue(col));
                 Gdiplus::Pen vPen(vCol, 1.45f);
@@ -2799,8 +2887,8 @@ struct GuiApp {
                     static_cast<Gdiplus::REAL>(S(336)) - 1.0f,
                     static_cast<Gdiplus::REAL>(S(24)) - 1.0f,
                     static_cast<Gdiplus::REAL>(S(5)),
-                    Gdiplus::Color(255, 240, 243, 246),
-                    Gdiplus::Color(255, 208, 216, 224),
+                    TC(240, 243, 246),
+                    TC(208, 216, 224),
                     1.0f);
 
                 RECT clipRc{ S(204), S(296), S(526), S(318) };
@@ -2809,7 +2897,7 @@ struct GuiApp {
 
                 HGDIOBJ oldF = SelectObject(hdc, hFont);
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, engine.IsBtSession() ? RGB(28, 36, 44) : RGB(110, 120, 130));
+                SetTextColor(hdc, engine.IsBtSession() ? TR(28, 36, 44) : TR(110, 120, 130));
                 RECT txtRc{ clipRc.left - marqueeOffsetPx, clipRc.top, clipRc.right + S(2000), clipRc.bottom };
                 DrawTextW(hdc, nowPlayingText.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SelectObject(hdc, oldF);
@@ -2819,22 +2907,22 @@ struct GuiApp {
             }
 
             Gdiplus::Color stateFill = telem.stateActive
-                ? Gdiplus::Color(255, 230, 244, 215)
-                : Gdiplus::Color(255, 253, 240, 213);
+                ? TC(230, 244, 215)
+                : TC(253, 240, 213);
             Gdiplus::Color stateBdr = telem.stateActive
-                ? Gdiplus::Color(255, 167, 209, 122)
-                : Gdiplus::Color(255, 229, 195, 132);
-            COLORREF stateTxt = telem.stateActive ? RGB(46, 107, 0) : RGB(138, 90, 0);
+                ? TC(167, 209, 122)
+                : TC(229, 195, 132);
+            COLORREF stateTxt = telem.stateActive ? TR(46, 107, 0) : TR(138, 90, 0);
 
-            Gdiplus::Color codecFill(255, 230, 244, 215);
-            Gdiplus::Color codecBdr(255, 167, 209, 122);
-            COLORREF codecTxt = RGB(46, 107, 0);
+            Gdiplus::Color codecFill = TC(230, 244, 215);
+            Gdiplus::Color codecBdr = TC(167, 209, 122);
+            COLORREF codecTxt = TR(46, 107, 0);
 
-            Gdiplus::Color grayFill(255, 236, 240, 243);
-            Gdiplus::Color grayBdr(255, 211, 219, 226);
-            COLORREF darkTxt  = RGB(34, 42, 51);
-            COLORREF okGreen  = RGB(46, 125, 50);
-            COLORREF errRed   = RGB(196, 43, 28);
+            Gdiplus::Color grayFill = TC(236, 240, 243);
+            Gdiplus::Color grayBdr = TC(211, 219, 226);
+            COLORREF darkTxt  = TR(34, 42, 51);
+            COLORREF okGreen  = TR(46, 125, 50);
+            COLORREF errRed   = TR(196, 43, 28);
 
             // 2-Column GPU-Z Sensor Pill Grid
             DrawTelemetryPill(g, hdc,  26, 366, 246, 22, L"Link State",    telem.state,     stateFill, stateBdr, stateTxt);
@@ -2856,7 +2944,7 @@ struct GuiApp {
             RECT noteRc{ S(28), S(498), S(532), S(518) };
             HGDIOBJ oldF = SelectObject(hdc, hSubFont);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(96, 108, 118));
+            SetTextColor(hdc, TR(96, 108, 118));
             DrawTextW(hdc, L"Target: Keep Underruns (U) and Overruns (O) at 0 during steady playback.", -1, &noteRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         } else if (activeTab == 1) {
@@ -2874,8 +2962,8 @@ struct GuiApp {
             if (ef.tabPage != activeTab) continue;
             bool en = IsWindowEnabled(ef.hwnd) != FALSE;
             bool foc = (ef.hwnd == focusedWnd);
-            Gdiplus::Color fillCol = en ? Gdiplus::Color(255, 255, 255, 255) : Gdiplus::Color(255, 242, 245, 248);
-            Gdiplus::Color bdrCol  = foc ? Gdiplus::Color(255, 118, 185, 0) : Gdiplus::Color(255, 198, 206, 214);
+            Gdiplus::Color fillCol = en ? TC(255, 255, 255) : TC(242, 245, 248);
+            Gdiplus::Color bdrCol  = foc ? TC(118, 185, 0) : TC(198, 206, 214);
             FillAndStrokeRoundRect(g,
                 static_cast<Gdiplus::REAL>(S(ef.x)) + 0.5f,
                 static_cast<Gdiplus::REAL>(S(ef.y)) + 0.5f,
@@ -2887,15 +2975,15 @@ struct GuiApp {
 
         // 5. Bottom Status Tip Bar (y: 576..604)
         {
-            Gdiplus::SolidBrush sbBr(Gdiplus::Color(255, 232, 237, 241));
+            Gdiplus::SolidBrush sbBr(TC(232, 237, 241));
             g.FillRectangle(&sbBr, 0, S(576), cw, ch - S(576));
-            Gdiplus::Pen topPen(Gdiplus::Color(255, 206, 214, 222), 1.0f);
+            Gdiplus::Pen topPen(TC(206, 214, 222), 1.0f);
             g.DrawLine(&topPen, 0, S(576), cw, S(576));
 
             RECT tipRc{ S(14), S(577), cw - S(14), ch };
             HGDIOBJ oldF = SelectObject(hdc, hFont);
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(44, 54, 64));
+            SetTextColor(hdc, TR(44, 54, 64));
             DrawTextW(hdc, statusTipText.c_str(), -1, &tipRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(hdc, oldF);
         }
@@ -3452,6 +3540,43 @@ struct GuiApp {
         DestroyMenu(menu);
     }
 
+    void RebuildBrushes() {
+        if (hBrushBg)           DeleteObject(hBrushBg);
+        if (hBrushCard)         DeleteObject(hBrushCard);
+        if (hBrushStatusBar)    DeleteObject(hBrushStatusBar);
+        if (hBrushDisabledEdit) DeleteObject(hBrushDisabledEdit);
+        hBrushBg           = CreateSolidBrush(TR(244, 246, 248));
+        hBrushCard         = CreateSolidBrush(TR(255, 255, 255));
+        hBrushStatusBar    = CreateSolidBrush(TR(232, 237, 241));
+        hBrushDisabledEdit = CreateSolidBrush(TR(242, 245, 248));
+    }
+
+    static BOOL CALLBACK ThemeChildProc(HWND h, LPARAM) {
+        wchar_t cls[32] = {};
+        GetClassNameW(h, cls, 32);
+        if (_wcsicmp(cls, L"ComboBox") == 0) {
+            SetWindowTheme(h, g_dark ? L"DarkMode_CFD" : nullptr, nullptr);
+        } else if (_wcsicmp(cls, L"Edit") == 0) {
+            SetWindowTheme(h, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+        }
+        return TRUE;
+    }
+
+    void ApplyChromeTheme() {
+        BOOL useDark = g_dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &useDark, sizeof(useDark));
+        EnumChildWindows(hwnd, ThemeChildProc, 0);
+    }
+
+    void ToggleTheme() {
+        g_dark = !g_dark;
+        cfg.darkMode = g_dark;
+        RebuildBrushes();
+        ApplyChromeTheme();
+        SaveConfigIni(cfg);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
     void BuildControls() {
         HDC hdc = GetDC(hwnd);
         dpi = GetDeviceCaps(hdc, LOGPIXELSX);
@@ -3479,10 +3604,9 @@ struct GuiApp {
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
 
-        hBrushBg           = CreateSolidBrush(RGB(244, 246, 248));
-        hBrushCard         = CreateSolidBrush(RGB(255, 255, 255));
-        hBrushStatusBar    = CreateSolidBrush(RGB(232, 237, 241));
-        hBrushDisabledEdit = CreateSolidBrush(RGB(242, 245, 248));
+        g_dark = cfg.darkMode;
+        RebuildBrushes();
+        ApplyChromeTheme();
 
         // ====================================================================
         // TAB 0: Audio & Bridge (inside rounded card y: 124..328)
@@ -3574,7 +3698,9 @@ struct GuiApp {
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 110, 534, 42, 30, IDC_BTN_TRAY);
         CreateCtrl(L"BUTTON", L"Close to tray", BS_OWNERDRAW | WS_TABSTOP, 166, 539, 114, 20, IDC_CHK_CLOSE_TRAY);
         CreateCtrl(L"STATIC", L"Cutlat v2.5", SS_RIGHT, 386, 541, 74, 18);
+        CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 298, 534, 42, 30, IDC_BTN_THEME);
         CreateCtrl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 468, 535, 78, 28, IDC_BTN_CLOSE_APP);
+        ApplyChromeTheme();
     }
 };
 
@@ -3666,26 +3792,36 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             return 0;
 
+        case WM_CTLCOLORLISTBOX: {
+            if (g_app) {
+                HDC hdc = reinterpret_cast<HDC>(wParam);
+                SetBkColor(hdc, TR(255, 255, 255));
+                SetTextColor(hdc, TR(30, 38, 46));
+                return reinterpret_cast<LRESULT>(g_app->hBrushCard);
+            }
+            break;
+        }
+
+        case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN: {
-            HWND ctrl = reinterpret_cast<HWND>(lParam);
+        case WM_CTLCOLORBTN: {            HWND ctrl = reinterpret_cast<HWND>(lParam);
             if (g_app) {
                 HDC hdc = reinterpret_cast<HDC>(wParam);
                 wchar_t cls[32] = {};
                 GetClassNameW(ctrl, cls, 32);
                 if (_wcsicmp(cls, L"Edit") == 0) {
                     if (IsWindowEnabled(ctrl)) {
-                        SetBkColor(hdc, RGB(255, 255, 255));
-                        SetTextColor(hdc, RGB(30, 38, 46));
+                        SetBkColor(hdc, TR(255, 255, 255));
+                        SetTextColor(hdc, TR(30, 38, 46));
                         return reinterpret_cast<LRESULT>(g_app->hBrushCard);
                     } else {
-                        SetBkColor(hdc, RGB(242, 245, 248));
-                        SetTextColor(hdc, RGB(140, 148, 156));
+                        SetBkColor(hdc, TR(242, 245, 248));
+                        SetTextColor(hdc, TR(140, 148, 156));
                         return reinterpret_cast<LRESULT>(g_app->hBrushDisabledEdit);
                     }
                 } else {
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, RGB(30, 38, 46));
+                    SetTextColor(hdc, TR(30, 38, 46));
                     return reinterpret_cast<LRESULT>(g_app->IsCardChild(ctrl) ? g_app->hBrushCard : g_app->hBrushBg);
                 }
             }
@@ -3833,6 +3969,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
                 case IDC_BTN_TRAY:
                     ShowWindow(hwnd, SW_HIDE);
+                    break;
+
+                case IDC_BTN_THEME:
+                    g_app->ToggleTheme();
                     break;
 
                 case IDC_BTN_CLOSE_APP:

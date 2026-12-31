@@ -5,7 +5,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.widget.ImageView
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +39,7 @@ class MainActivity : Activity() {
         private const val KEY_MANUAL_VOL = "manual_vol_pct"
         private const val KEY_PKT_FRAMES = "packet_frames"
         private const val KEY_IDLE_AUTO_STOP = "idle_auto_stop"
+        private const val KEY_DARK_MODE = "dark_mode"
 
         private const val DEFAULT_IP = "192.168.1.105"
         private const val DEFAULT_PORT = 9090
@@ -72,26 +77,89 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeSectionHeader(text: String, dp: Float): TextView {
-        return TextView(this).apply {
-            this.text = text.uppercase()
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(typeface, Typeface.BOLD)
-            alpha = 0.72f
-            setPadding(0, (16 * dp).toInt(), 0, (6 * dp).toInt())
+    // ---- Windows-app design tokens (match linein_passthrough.cpp) ----
+    private val cGreen = 0xFF76B900.toInt()
+    private val cGreenDark = 0xFF60A800.toInt()
+    private val cRed = 0xFFC42B1C.toInt()
+    private var dark = false
+    private val cBg get() = if (dark) 0xFF14181C.toInt() else 0xFFF4F6F8.toInt()
+    private val cCard get() = if (dark) 0xFF1F252B.toInt() else 0xFFFFFFFF.toInt()
+    private val cCardBorder get() = if (dark) 0xFF38424C.toInt() else 0xFFD4DCE4.toInt()
+    private val cFieldFill get() = if (dark) 0xFF1A1F24.toInt() else 0xFFF0F3F6.toInt()
+    private val cFieldBorder get() = if (dark) 0xFF46515C.toInt() else 0xFFD0D8E0.toInt()
+    private val cText get() = if (dark) 0xFFE8EEF2.toInt() else 0xFF182028.toInt()
+    private val cTextMuted get() = if (dark) 0xFFA9B6C0.toInt() else 0xFF5A6772.toInt()
+    private val cHdrA = 0xFF182616.toInt()
+    private val cHdrB = 0xFF263B20.toInt()
+    private val cStatusBar get() = if (dark) 0xFF262E36.toInt() else 0xFFE8EDF1.toInt()
+
+    private lateinit var statusPill: TextView
+
+    private fun rounded(fill: Int, stroke: Int, radiusDp: Float, dp: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * dp
+            setColor(fill)
+            if (stroke != 0) setStroke(maxOf(1, dp.toInt()), stroke)
         }
     }
 
-    private fun makeDivider(dp: Float): View {
-        return View(this).apply {
+    private fun makeCard(title: String?, dp: Float): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cCard, cCardBorder, 6f, dp)
+            val p = (14 * dp).toInt()
+            setPadding(p, (12 * dp).toInt(), p, p)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                maxOf(1, (1 * dp).toInt())
-            ).apply {
-                topMargin = (6 * dp).toInt()
-                bottomMargin = (4 * dp).toInt()
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (10 * dp).toInt() }
+
+            if (title != null) {
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 0, 0, (10 * dp).toInt())
+                }
+                row.addView(View(context).apply {
+                    setBackgroundColor(cGreen)
+                    layoutParams = LinearLayout.LayoutParams((3 * dp).toInt(), (14 * dp).toInt()).apply {
+                        marginEnd = (8 * dp).toInt()
+                    }
+                })
+                row.addView(TextView(context).apply {
+                    text = title.uppercase()
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTypeface(typeface, Typeface.BOLD)
+                    letterSpacing = 0.04f
+                    setTextColor(cText)
+                })
+                addView(row)
             }
-            setBackgroundColor(0x33888888)
+        }
+    }
+
+    private fun makeLabel(text: String, dp: Float): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(cTextMuted)
+            setPadding(0, 0, 0, (4 * dp).toInt())
+        }
+    }
+
+    private fun styleField(e: EditText, dp: Float) {
+        e.background = rounded(cFieldFill, cFieldBorder, 6f, dp)
+        e.setTextColor(cText)
+        e.setHintTextColor(if (dark) 0xFF7C8A96.toInt() else 0xFF98A4AE.toInt())
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        e.setPadding((10 * dp).toInt(), 0, (10 * dp).toInt(), 0)
+        e.minHeight = (40 * dp).toInt()
+        e.highlightColor = 0x5576B900
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            e.textCursorDrawable = GradientDrawable().apply {
+                setColor(cGreen); setSize(maxOf(2, (2 * dp).toInt()), 0)
+            }
         }
     }
 
@@ -108,71 +176,128 @@ class MainActivity : Activity() {
         selectedPacketFrames = if (PACKET_FRAME_OPTIONS.contains(savedPktFrames)) savedPktFrames else DEFAULT_PKT_FRAMES
         AudioStreamService.streamVolumePercent.set(savedManualVol)
 
+        dark = prefs.getBoolean(KEY_DARK_MODE, false)
         val dp = resources.displayMetrics.density
-        val pad = (20 * dp).toInt()
         val gap = (10 * dp).toInt()
+        val green = ColorStateList.valueOf(cGreen)
+
+        @Suppress("DEPRECATION")
+        window.statusBarColor = cHdrA
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = cStatusBar
+        @Suppress("DEPRECATION")
+        window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg)
+            fitsSystemWindows = true
+        }
+
+        // --- Dark forest-olive header banner with icon, title, status pill ---
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(cHdrA, cHdrB))
+            setPadding((16 * dp).toInt(), (14 * dp).toInt(), (16 * dp).toInt(), (14 * dp).toInt())
+        }
+        header.addView(ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            layoutParams = LinearLayout.LayoutParams((42 * dp).toInt(), (42 * dp).toInt()).apply {
+                marginEnd = (12 * dp).toInt()
+            }
+        })
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "Cutlat Audio Sender"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            isSingleLine = true
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "48 kHz / 16-bit PCM over Wi-Fi UDP (CTLT)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(0xFFBCD0B6.toInt())
+            isSingleLine = true
+            setPadding(0, (2 * dp).toInt(), 0, 0)
+        })
+        header.addView(titleCol)
+        statusPill = TextView(this).apply {
+            text = "STOPPED"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
+            background = rounded(cGreen, 0xFF92D420.toInt(), 6f, dp)
+        }
+        header.addView(TextView(this).apply {
+            text = if (dark) "\u2600" else "\u263E"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            contentDescription = if (dark) "Switch to light mode" else "Switch to dark mode"
+            background = rounded(0x22FFFFFF, 0x44FFFFFF, 6f, dp)
+            setOnClickListener {
+                prefs.edit().putBoolean(KEY_DARK_MODE, !dark).apply()
+                recreate()
+            }
+            layoutParams = LinearLayout.LayoutParams((36 * dp).toInt(), (34 * dp).toInt()).apply {
+                marginEnd = (8 * dp).toInt()
+            }
+        })
+        header.addView(statusPill)
+        outer.addView(header)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
+            val p = (14 * dp).toInt()
+            setPadding(p, p, p, p)
         }
 
-        // --- Header ---
-        val title = TextView(this).apply {
-            text = "Cutlat Wi-Fi Audio Sender"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        val subtitle = TextView(this).apply {
-            text = "48 kHz / 16-bit Lossless Stereo PCM over UDP (CTLT)"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            alpha = 0.78f
-            setPadding(0, (3 * dp).toInt(), 0, (6 * dp).toInt())
-        }
-        root.addView(title)
-        root.addView(subtitle)
-        root.addView(makeDivider(dp))
+        // --- Card 1: Network & Framing ---
+        val netCard = makeCard("Network & Framing", dp)
 
-        // --- Section 1: Network & Packet Framing ---
-        root.addView(makeSectionHeader("Network & Framing", dp))
-
-        val addrRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        val addrRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val ipCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2.2f).apply {
-                marginEnd = (10 * dp).toInt()
+                marginEnd = gap
             }
         }
-        ipCol.addView(TextView(this).apply { text = "Windows PC IP" })
+        ipCol.addView(makeLabel("Windows PC IP", dp))
         ipInput = EditText(this).apply {
             setText(savedIp)
             hint = DEFAULT_IP
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             isSingleLine = true
         }
+        styleField(ipInput, dp)
         ipCol.addView(ipInput)
 
         val portCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f)
         }
-        portCol.addView(TextView(this).apply { text = "UDP Port" })
+        portCol.addView(makeLabel("UDP Port", dp))
         portInput = EditText(this).apply {
             setText(savedPort.toString())
             hint = DEFAULT_PORT.toString()
             inputType = InputType.TYPE_CLASS_NUMBER
             isSingleLine = true
         }
+        styleField(portInput, dp)
         portCol.addView(portInput)
 
         addrRow.addView(ipCol)
         addrRow.addView(portCol)
-        root.addView(addrRow)
+        netCard.addView(addrRow)
 
-        root.addView(TextView(this).apply {
-            text = "UDP Packet Size (MTU Tuning)"
+        netCard.addView(makeLabel("UDP Packet Size (MTU Tuning)", dp).apply {
             setPadding(0, gap, 0, (4 * dp).toInt())
         })
         pktSpinner = Spinner(this).apply {
@@ -181,28 +306,41 @@ class MainActivity : Activity() {
                 android.R.layout.simple_spinner_dropdown_item,
                 PACKET_LABELS
             )
+            background = rounded(cFieldFill, cFieldBorder, 6f, dp)
+            setPadding((6 * dp).toInt(), 0, (6 * dp).toInt(), 0)
+            minimumHeight = (40 * dp).toInt()
             val initIdx = PACKET_FRAME_OPTIONS.indexOf(selectedPacketFrames).coerceAtLeast(0)
             setSelection(initIdx)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    (view as? TextView)?.apply {
+                        setTextColor(cText)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    }
                     selectedPacketFrames = PACKET_FRAME_OPTIONS[position]
                     prefs.edit().putInt(KEY_PKT_FRAMES, selectedPacketFrames).apply()
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
         }
-        root.addView(pktSpinner)
+        netCard.addView(pktSpinner, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, (40 * dp).toInt()))
+        root.addView(netCard)
 
-        // --- Section 2: Audio & Power ---
-        root.addView(makeSectionHeader("Audio & Power Saving", dp))
-
+        // --- Card 2: Audio & Power ---
+        val audioCard = makeCard("Audio & Power Saving", dp)
         volLabel = TextView(this).apply {
             text = "Stream Volume: $savedManualVol%  (100% = bit-perfect)"
-            setPadding(0, (2 * dp).toInt(), 0, (4 * dp).toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(cText)
+            setPadding(0, 0, 0, (4 * dp).toInt())
         }
         volSeekBar = SeekBar(this).apply {
             max = 100
             progress = savedManualVol
+            progressTintList = green
+            thumbTintList = green
+            secondaryProgressTintList = green
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -215,56 +353,82 @@ class MainActivity : Activity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
-        root.addView(volLabel)
-        root.addView(volSeekBar)
+        audioCard.addView(volLabel)
+        audioCard.addView(volSeekBar)
 
         autoStopCheck = CheckBox(this).apply {
             text = "Auto-stop after 30 min silence (saves battery)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(cText)
+            buttonTintList = green
             isChecked = savedAutoStop
-            setPadding(0, gap, 0, 0)
+            setPadding((6 * dp).toInt(), 0, 0, 0)
             setOnCheckedChangeListener { _, isChecked ->
                 prefs.edit().putBoolean(KEY_IDLE_AUTO_STOP, isChecked).apply()
             }
         }
-        root.addView(autoStopCheck)
+        audioCard.addView(autoStopCheck, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = gap })
+        root.addView(audioCard)
 
-        // --- Primary Action ---
-        toggleButton = Button(this).apply {
-            text = "Start Streaming"
-            setOnClickListener { onToggleClicked() }
-        }
-        val btnParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = (18 * dp).toInt()
-            bottomMargin = (14 * dp).toInt()
-        }
-        root.addView(toggleButton, btnParams)
-        root.addView(makeDivider(dp))
-
-        // --- Section 3: Live Telemetry ---
-        root.addView(makeSectionHeader("Live Status", dp))
-
+        // --- Card 3: Live Telemetry ---
+        val liveCard = makeCard("Live Telemetry", dp)
         statusView = TextView(this).apply {
             text = "State: Stopped"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(cText)
             typeface = Typeface.MONOSPACE
         }
         detailView = TextView(this).apply {
             text = "Rate: 0 pkt/s  |  Silence DTX: Ready"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(cTextMuted)
             typeface = Typeface.MONOSPACE
-            alpha = 0.85f
             setPadding(0, (4 * dp).toInt(), 0, 0)
         }
-        root.addView(statusView)
-        root.addView(detailView)
-
-        val scroll = ScrollView(this).apply {
-            addView(root)
+        val telemetryPill = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cFieldFill, cFieldBorder, 5f, dp)
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         }
-        setContentView(scroll)
+        telemetryPill.addView(statusView)
+        telemetryPill.addView(detailView)
+        liveCard.addView(telemetryPill)
+        root.addView(liveCard)
+
+        outer.addView(ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // --- Persistent bottom action bar ---
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(cStatusBar)
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+        }
+        toggleButton = Button(this).apply {
+            text = "Start Streaming"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(0xFFFFFFFF.toInt())
+            stateListAnimator = null
+            setOnClickListener { onToggleClicked() }
+        }
+        bar.addView(toggleButton, LinearLayout.LayoutParams(0, (46 * dp).toInt(), 1f))
+        bar.addView(TextView(this).apply {
+            text = "Cutlat v2.5"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(cTextMuted)
+            gravity = Gravity.END
+            setPadding((12 * dp).toInt(), 0, 0, 0)
+        })
+        outer.addView(bar)
+
+        setContentView(outer)
         updateUiState()
     }
 
@@ -384,6 +548,11 @@ class MainActivity : Activity() {
     private fun updateUiState() {
         val active = AudioStreamService.isStreaming.get()
         toggleButton.text = if (active) "Stop Streaming" else "Start Streaming"
+        toggleButton.background = rounded(if (active) cRed else cGreen, if (active) 0xFFE0584A.toInt() else 0xFF92D420.toInt(), 6f, resources.displayMetrics.density)
+        statusPill.text = if (active) "STREAMING" else "STOPPED"
+        val fieldAlpha = if (active) 0.55f else 1f
+        ipInput.alpha = fieldAlpha; portInput.alpha = fieldAlpha; pktSpinner.alpha = fieldAlpha
+        autoStopCheck.alpha = fieldAlpha
         ipInput.isEnabled = !active
         portInput.isEnabled = !active
         pktSpinner.isEnabled = !active
