@@ -579,6 +579,10 @@ int btstack_main(int argc, const char *argv[]) {
 
     l2cap_init();
     sdp_init();
+#ifdef ENABLE_BLE
+    /* LE Security Manager: needed for cross-transport key derivation after BR/EDR pairing */
+    sm_init();
+#endif
     a2dp_sink_init();
     avrcp_init();
     avrcp_controller_init();
