@@ -237,7 +237,8 @@ class MainActivity : Activity() {
                 recreate()
             }
             layoutParams = LinearLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt())
-        })        outer.addView(header)
+        })
+        outer.addView(header)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
